@@ -1,0 +1,27 @@
+# ===== 機密：絕對不要 commit =====
+.env
+.env.*
+!.env.example
+*.pem
+.aws/
+
+# ===== Python =====
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# ===== Streamlit =====
+.streamlit/secrets.toml
+
+# ===== 執行時產生的情資檔（每個人本機不同，避免 merge 衝突）=====
+data/intel.json
+data/intel.json.tmp*
+
+# ===== 編輯器 / 系統 =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
