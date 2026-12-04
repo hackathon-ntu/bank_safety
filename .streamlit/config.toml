@@ -1,0 +1,8 @@
+# Streamlit 設定（有 commit；機密請放 .env，不要放這裡）
+
+[server]
+# 預設只綁本機：只有這台電腦的瀏覽器連得到（http://localhost:8501）。
+# 銀行情資後台沒有登入機制，所以不要預設開放給同一個網路的其他人。
+# 要讓同網路的人看 demo：streamlit run app.py --server.address 0.0.0.0
+# 並且先在 .env 設 ADMIN_PASSWORD（見 README「給同網路的人看 demo」）。
+address = "localhost"

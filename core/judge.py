@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 from core import bedrock
@@ -37,6 +38,13 @@ MAX_INPUT_CHARS = 4000
 
 # ---------------------------------------------------------------------------
 # 關鍵字規則：MOCK 模式的假資料來源，也是 Bedrock 失敗時的備援
+#
+# 分數 = 強訊號 × 30 ＋ 類型關鍵字 × 20 ＋ 一般關鍵字 × 5（上限 95），50 分以上判為詐騙。
+#   - 強訊號：訊息在「要求對方採取動作」（匯款轉帳、操作 ATM／網銀、交出密碼或驗證碼、加 LINE 私聊）
+#   - 類型關鍵字：各詐騙類型的常見用語，用來決定 scam_type
+#   - 一般關鍵字：只是「出現」而已（帳戶、連結、今天內…），正常通知也常有，所以分數很低
+# 只出現一兩個關鍵字的正常通知（老師提醒繳費、銀行通知轉帳成功）不會被判成詐騙；
+# 關鍵字不多但明確要求匯款的訊息（假冒親友借錢）會被判成詐騙。
 # ---------------------------------------------------------------------------
 TYPE_KEYWORDS: dict[str, list[str]] = {
     "假投資": ["投資", "飆股", "股票", "老師", "保證獲利", "穩賺", "報酬", "加密貨幣",
@@ -46,22 +54,53 @@ TYPE_KEYWORDS: dict[str, list[str]] = {
              "通緝", "法院", "健保卡", "人頭帳戶", "公證"],
     "解除分期付款": ["分期", "重複扣款", "解除", "設定錯誤", "升級會員", "atm", "扣款", "客服"],
     "假交友": ["寶貝", "親愛的", "交友", "見面", "想你"],
-    "假冒親友": ["換號碼", "我是你兒子", "我是你孫子", "猜猜我是誰", "急用", "借我"],
+    "假冒親友": ["換號碼", "我是你兒子", "我是你孫子", "猜猜我是誰", "急用", "借我", "車禍", "醫藥費"],
     "假求職": ["高薪", "在家工作", "打字員", "兼職", "日領", "提供帳戶", "寄存摺", "提款卡"],
 }
-GENERIC_KEYWORDS = ["匯款", "轉帳", "帳戶", "帳號", "line", "加賴", "連結", "點擊", "http",
-                    "立即", "馬上", "今天內", "密碼", "驗證碼", "保證"]
+GENERIC_KEYWORDS = ["匯款", "轉帳", "帳戶", "帳號", "line", "lineid", "加賴", "連結", "點擊", "http://", "https://",
+                    "www.", "立即", "馬上", "今天內", "密碼", "驗證碼"]
+
+# 強訊號：要求對方採取金流或交出憑證的動作。英文字前後不能接英文字母（atm 不能命中 treatment）。
+_ATM = r"(?:(?<![a-z])atm(?![a-z])|提款機|網銀|網路銀行)"
+_LINE = r"(?:(?<![a-z])line(?![a-z])|賴)"
+STRONG_SIGNALS: list[tuple[str, re.Pattern[str]]] = [
+    # 「匯到／轉入／存進…」「先匯／先付…」「匯…保證金」；單純的「轉帳成功」「匯款通知」不算
+    ("要求匯款或轉帳", re.compile(
+        r"(?:匯款?|存款?|轉帳|轉錢)(?:到|入|至|進|去|給)|轉(?:到|入|至|進)|先(?:匯|轉|付|繳)"
+        r"|[匯轉付繳][^,，。!！?？\n]{0,8}(?:保證金|驗證金|手續費|解凍金)|(?:監管|安全)帳戶")),
+    ("要求操作 ATM 或網銀", re.compile(
+        rf"(?:到|去|至|前往|操作|使用|用)[^,，。\n]{{0,6}}{_ATM}|{_ATM}[^,，。\n]{{0,10}}(?:操作|解除|設定|轉)")),
+    # 「請勿提供密碼」這種提醒不算
+    ("索取密碼或驗證碼", re.compile(
+        r"(?<![勿要別])(?:提供|告訴|告知|給我|輸入|回傳|傳給|報給|唸給)[^,，。\n]{0,10}(?:驗證碼|密碼|(?<![a-z])otp(?![a-z])|提款卡|存摺)")),
+    ("誘導加 LINE 私聊", re.compile(rf"加[^,，。\n]{{0,8}}{_LINE}|{_LINE}\s*(?:id)?\s*加")),
+]
+STRONG_WEIGHT, TYPE_WEIGHT, GENERIC_WEIGHT = 30, 20, 5
+SCAM_THRESHOLD = 50
+
+
+def keyword_hit(keyword: str, lowered: str) -> bool:
+    """關鍵字有沒有出現在（已轉小寫的）文字裡。
+
+    中文關鍵字用子字串比對；純英數的關鍵字要「整詞」才算（前後不能再接英數字），
+    避免 online、deadline 命中 line，treatment 命中 atm。
+    """
+    if keyword.isascii() and keyword.isalnum():
+        return re.search(rf"(?<![a-z0-9]){re.escape(keyword)}(?![a-z0-9])", lowered) is not None
+    return keyword in lowered
 
 
 def rule_based_judge(text: str) -> dict[str, Any]:
     """純關鍵字判斷（不呼叫任何 API）。"""
     lowered = text.lower()
-    type_hits = {t: [k for k in kws if k in lowered] for t, kws in TYPE_KEYWORDS.items()}
-    generic_hits = [k for k in GENERIC_KEYWORDS if k in lowered]
+    type_hits = {t: [k for k in kws if keyword_hit(k, lowered)] for t, kws in TYPE_KEYWORDS.items()}
+    generic_hits = [k for k in GENERIC_KEYWORDS if keyword_hit(k, lowered)]
+    strong_hits = [label for label, pattern in STRONG_SIGNALS if pattern.search(lowered)]
     best_type, best_hits = max(type_hits.items(), key=lambda kv: len(kv[1]))
 
-    risk = min(95, len(best_hits) * 20 + len(generic_hits) * 10)
-    is_scam = risk >= 50
+    risk = min(95, len(strong_hits) * STRONG_WEIGHT + len(best_hits) * TYPE_WEIGHT
+               + len(generic_hits) * GENERIC_WEIGHT)
+    is_scam = risk >= SCAM_THRESHOLD
     if not is_scam:
         scam_type = "非詐騙"
     elif best_hits:
@@ -69,11 +108,13 @@ def rule_based_judge(text: str) -> dict[str, Any]:
     else:
         scam_type = "其他詐騙"
 
+    parts = []
+    if strong_hits:
+        parts.append("訊息" + "、".join(strong_hits))
     all_hits = best_hits + generic_hits
     if all_hits:
-        reason = "偵測到可疑關鍵字：" + "、".join(all_hits[:6])
-    else:
-        reason = "未偵測到常見詐騙關鍵字（關鍵字規則僅供參考）"
+        parts.append("偵測到可疑關鍵字：" + "、".join(all_hits[:6]))
+    reason = "；".join(parts) or "未偵測到常見詐騙關鍵字（關鍵字規則僅供參考）"
     return {"is_scam": is_scam, "scam_type": scam_type, "risk": risk, "reason": reason}
 
 
