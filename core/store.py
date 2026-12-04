@@ -48,6 +48,7 @@ except ImportError:  # Windows
 
 from core.bedrock import PROJECT_ROOT
 from core.grandma import bank_name, empty_intel, normalize_account, normalize_bank_code
+from core.phones import extract_phones, normalize_phone
 
 # 帳戶審核狀態（銀行後台使用）
 STATUS_PENDING = "待審核"
@@ -146,6 +147,17 @@ def _empty_db() -> dict[str, Any]:
     return {"version": 1, "conversations": {}, "accounts": {}, "line_ids": {}, "urls": {}}
 
 
+def _extra_buckets() -> dict[str, Any]:
+    """MVP 新增的資料區塊。刻意不放進 _empty_db()：舊的 demo_intel.json 沒有這些區塊，匯入驗證時才不會被擋。
+
+    phones          電話情資，結構同 line_ids
+    reports         民眾回報（阿嬤識詐 bot）
+    patterns        新型手法卡
+    transfer_checks 模擬雷神的轉帳查詢紀錄
+    """
+    return {"phones": {}, "reports": {}, "patterns": {}, "transfer_checks": []}
+
+
 def load() -> dict[str, Any]:
     """讀整個資料檔；檔案不存在回傳空資料。檔案壞掉會先備份再回傳空資料。
 
@@ -155,14 +167,16 @@ def load() -> dict[str, Any]:
     with _lock:
         p = data_path()
         if not p.exists():
-            return _empty_db()
+            return {**_empty_db(), **_extra_buckets()}
         try:
             db = json.loads(p.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             backup = p.with_name(f"{p.name}.corrupt-{datetime.now():%Y%m%d%H%M%S}")
             p.rename(backup)
-            return _empty_db()
+            return {**_empty_db(), **_extra_buckets()}
         for k, v in _empty_db().items():
+            db.setdefault(k, v)
+        for k, v in _extra_buckets().items():
             db.setdefault(k, v)
         if isinstance(db["conversations"], dict):
             db["conversations"] = {cid: c for cid, c in db["conversations"].items() if has_messages(c)}
@@ -215,7 +229,9 @@ def _touch(
     return entity, existed and new_report
 
 
-def _register_intel(db: dict[str, Any], conv_id: str, intel: dict[str, Any], now: str) -> None:
+def _register_intel(
+    db: dict[str, Any], conv_id: str, intel: dict[str, Any], now: str, phones: list[str] | None = None
+) -> None:
     account = normalize_account(intel.get("account"))
     bank_code = normalize_bank_code(intel.get("bank_code"))
     line_id = (intel.get("line_id") or "").strip()
@@ -250,6 +266,17 @@ def _register_intel(db: dict[str, Any], conv_id: str, intel: dict[str, Any], now
     if url:
         ent, _ = _touch(db["urls"], url.lower(), conv_id, now, {"url": url, "accounts": []})
         _add_unique(ent["accounts"], account)
+
+    for phone in phones or []:
+        ent, _ = _touch(db["phones"], phone, conv_id, now, {"phone": phone, "accounts": []})
+        _add_unique(ent["accounts"], account)
+        if account:
+            _add_unique(db["accounts"][account].setdefault("phones", []), phone)
+
+
+def scammer_text(conv: dict[str, Any] | None) -> str:
+    """一場對話裡詐騙方說過的所有話（電話只從詐騙方的話抽，阿嬤編的號碼不算）。"""
+    return "\n".join(m.get("content", "") for m in (conv or {}).get("messages") or [] if m.get("role") == "scammer")
 
 
 # ---------------------------------------------------------------------------
@@ -299,7 +326,7 @@ def save_conversation(conv: dict[str, Any]) -> None:
         db = load()
         conv["updated_at"] = now
         db["conversations"][conv["id"]] = conv
-        _register_intel(db, conv["id"], conv.get("intel") or {}, now)
+        _register_intel(db, conv["id"], conv.get("intel") or {}, now, extract_phones(scammer_text(conv)))
         _save(db)
 
 
@@ -366,4 +393,190 @@ def import_from(path: str | Path = DEMO_PATH) -> None:
             raise ValueError(f"無法讀取情資檔 {path}：{e}") from e
         if not isinstance(db, dict) or not all(isinstance(db.get(k), dict) for k in _empty_db() if k != "version"):
             raise ValueError(f"{path} 不是有效的情資檔")
+        _save(db)
+
+
+# ---------------------------------------------------------------------------
+# 電話情資
+# ---------------------------------------------------------------------------
+def list_phones() -> list[dict[str, Any]]:
+    return _sorted_entities("phones")
+
+
+# ---------------------------------------------------------------------------
+# 民眾回報（阿嬤識詐 bot）
+#   和對話分開存：不增加帳戶的 count / conversation_ids（那是臥底阿嬤的對話），
+#   改記在 report_ids。民眾回報不會讓「已排除」的帳戶重新開啟，避免惡意灌單。
+# ---------------------------------------------------------------------------
+REPORT_INPUT_TYPES = ("text", "image", "file")
+
+
+def _entity_for_report(bucket: dict[str, Any], key: str, now: str, defaults: dict[str, Any]) -> dict[str, Any]:
+    ent = bucket.get(key)
+    if ent is None:
+        ent = {**defaults, "count": 0, "conversation_ids": [], "first_seen": now, "last_seen": now}
+        bucket[key] = ent
+    ent["last_seen"] = now
+    return ent
+
+
+def add_report(
+    *,
+    user_hash: str,
+    input_type: str,
+    redacted_text: str,
+    judge: dict[str, Any] | None,
+    intel: dict[str, Any] | None,
+    phones: list[str] | None = None,
+) -> dict[str, Any]:
+    """存一筆民眾回報，並把其中的詐騙方帳號／LINE ID／網址／電話登記成情資（來源：民眾回報）。
+
+    user_hash：雜湊後的使用者代號，只用來計算「幾位不同的民眾回報過」，不存原始 LINE user ID。
+    """
+    if input_type not in REPORT_INPUT_TYPES:
+        raise ValueError(f"未知的 input_type：{input_type}")
+    intel = intel or {}
+    now = _now()
+    report = {
+        "id": f"rep-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}",
+        "created_at": now,
+        "user_hash": user_hash,
+        "input_type": input_type,
+        "redacted_text": redacted_text,
+        "judge": judge,
+        "intel": intel,
+        "phones": [p for p in (normalize_phone(x) for x in phones or []) if p],
+        "promoted": False,
+    }
+    with _write_lock():
+        db = load()
+        db["reports"][report["id"]] = report
+        rid = report["id"]
+        account = normalize_account(intel.get("account"))
+        bank_code = normalize_bank_code(intel.get("bank_code"))
+        line_id = (intel.get("line_id") or "").strip()
+        url = (intel.get("url") or "").strip()
+        if account:
+            acc = _entity_for_report(db["accounts"], account, now, {
+                "account": account, "bank_code": None, "bank_name": "", "account_names": [],
+                "scam_types": [], "tactics": [], "line_ids": [], "urls": [],
+                "status": STATUS_PENDING, "status_updated_at": None,
+            })
+            _add_unique(acc.setdefault("report_ids", []), rid)
+            if bank_code and not acc.get("bank_code"):
+                acc["bank_code"], acc["bank_name"] = bank_code, bank_name(bank_code)
+            _add_unique(acc["account_names"], intel.get("account_name"))
+            _add_unique(acc["scam_types"], intel.get("scam_type") or (judge or {}).get("scam_type"))
+            for t in intel.get("tactics") or []:
+                _add_unique(acc["tactics"], t)
+            _add_unique(acc["line_ids"], line_id)
+            _add_unique(acc["urls"], url)
+            for p in report["phones"]:
+                _add_unique(acc.setdefault("phones", []), p)
+        for bucket, key, defaults in (
+            ("line_ids", line_id.lower(), {"line_id": line_id, "accounts": []}),
+            ("urls", url.lower(), {"url": url, "accounts": []}),
+            *(("phones", p, {"phone": p, "accounts": []}) for p in report["phones"]),
+        ):
+            if key:
+                ent = _entity_for_report(db[bucket], key, now, defaults)
+                _add_unique(ent.setdefault("report_ids", []), rid)
+                _add_unique(ent["accounts"], account)
+        _save(db)
+    return report
+
+
+def list_reports() -> list[dict[str, Any]]:
+    """民眾回報，最新的在前。"""
+    return sorted(load()["reports"].values(), key=lambda r: r.get("created_at", ""), reverse=True)
+
+
+def mark_report_promoted(report_id: str) -> None:
+    """專員把這筆民眾回報轉成誘餌目標。"""
+    with _write_lock():
+        db = load()
+        if report_id not in db["reports"]:
+            raise KeyError(f"找不到民眾回報：{report_id}")
+        db["reports"][report_id]["promoted"] = True
+        db["reports"][report_id]["promoted_at"] = _now()
+        _save(db)
+
+
+# ---------------------------------------------------------------------------
+# 雷神回饋與轉帳查詢紀錄
+# ---------------------------------------------------------------------------
+RAYTHEON_RESULTS = ("已設控", "不設控", "已列警示")
+
+
+def set_raytheon_decision(account: str, result: str, note: str = "") -> dict[str, Any]:
+    """雷神（或模擬雷神）回傳的設控結果。"""
+    if result not in RAYTHEON_RESULTS:
+        raise ValueError(f"未知的設控結果：{result}（可用：{RAYTHEON_RESULTS}）")
+    with _write_lock():
+        db = load()
+        key = normalize_account(account)
+        if not key or key not in db["accounts"]:
+            raise KeyError(f"找不到帳號：{account}")
+        acc = db["accounts"][key]
+        acc["raytheon_status"] = result
+        acc["raytheon_note"] = note
+        acc["raytheon_updated_at"] = _now()
+        _save(db)
+        return acc
+
+
+def log_transfer_check(entry: dict[str, Any]) -> None:
+    """記錄一次轉帳查詢（模擬雷神用），最多保留最近 500 筆。"""
+    with _write_lock():
+        db = load()
+        db["transfer_checks"] = (db.get("transfer_checks") or [])[-499:] + [{"ts": _now(), **entry}]
+        _save(db)
+
+
+def list_transfer_checks() -> list[dict[str, Any]]:
+    return list(reversed(load().get("transfer_checks") or []))
+
+
+def account_updated_at(acc: dict[str, Any]) -> str:
+    """帳戶最後一次有變動的時間（增量 feed 用）。"""
+    return max(
+        (acc.get(k) or "" for k in ("last_seen", "status_updated_at", "raytheon_updated_at", "reopened_at")),
+        default="",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 新型手法卡（core/patterns.py 產生）
+# ---------------------------------------------------------------------------
+PATTERN_CANDIDATE = "候選"
+PATTERN_CONFIRMED = "已確認"
+PATTERN_REJECTED = "已駁回"
+PATTERN_STATUSES = (PATTERN_CANDIDATE, PATTERN_CONFIRMED, PATTERN_REJECTED)
+
+
+def save_patterns(cards: list[dict[str, Any]]) -> None:
+    """寫入（或更新）新型手法卡；已確認／已駁回的卡片保留原狀態。"""
+    with _write_lock():
+        db = load()
+        for card in cards:
+            old = db["patterns"].get(card["id"])
+            if old and old.get("status") in (PATTERN_CONFIRMED, PATTERN_REJECTED):
+                card = {**card, "status": old["status"], "status_updated_at": old.get("status_updated_at")}
+            db["patterns"][card["id"]] = card
+        _save(db)
+
+
+def list_patterns() -> list[dict[str, Any]]:
+    return sorted(load()["patterns"].values(), key=lambda p: (len(p.get("member_ids") or []), p.get("last_seen", "")), reverse=True)
+
+
+def set_pattern_status(pattern_id: str, status: str) -> None:
+    if status not in PATTERN_STATUSES:
+        raise ValueError(f"未知的狀態：{status}")
+    with _write_lock():
+        db = load()
+        if pattern_id not in db["patterns"]:
+            raise KeyError(f"找不到新型手法卡：{pattern_id}")
+        db["patterns"][pattern_id]["status"] = status
+        db["patterns"][pattern_id]["status_updated_at"] = _now()
         _save(db)

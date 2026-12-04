@@ -1,4 +1,6 @@
-"""首頁：貼上可疑訊息 → AI 詐騙判斷 → 「交給阿嬤處理」。
+"""首頁＝反詐專員操作台：登錄詐騙線索（誘餌帳號收到的訊息、165 公開情資、民眾回報）→ AI 判斷 → 派臥底阿嬤處理。
+
+民眾不會用到這一頁：民眾端是「阿嬤」識詐 LINE bot（pages/3_阿嬤_民眾LINE.py 是它的模擬視窗）。
 
 執行：streamlit run app.py
 """
@@ -18,6 +20,10 @@ st.set_page_config(page_title="Scam the Scammer", page_icon="👵", layout="cent
 SAMPLES_PATH = Path(__file__).parent / "data" / "sample_messages.json"
 GRANDMA_PAGE = "pages/1_阿嬤對話.py"
 
+# 誘餌帳號（MVP 先寫死；正式版由誘餌帳號管理 S12 維護）
+DECOYS = ["誘餌帳號 A（LINE・王阿嬤・台中）", "誘餌帳號 B（LINE・陳阿嬤・高雄）", "誘餌帳號 C（簡訊・林阿嬤・台北）"]
+LEAD_SOURCES = ["誘餌帳號收到的訊息", "民眾回報轉來的目標", "165 公開詐騙情資", "行內既有案件"]
+
 
 @st.cache_data
 def load_samples() -> list[dict[str, str]]:
@@ -35,6 +41,10 @@ def fill_sample(text: str) -> None:
 
 def hand_to_grandma(text: str, result: dict) -> None:
     conv = store.new_conversation(first_message=text, judge=result)
+    # 記下這條線索用哪個誘餌帳號、從哪裡來（風險評分會計算「涉及幾個誘餌帳號」）
+    conv["decoy_id"] = st.session_state.get("decoy_id") or DECOYS[0]
+    conv["lead_source"] = st.session_state.get("lead_source") or LEAD_SOURCES[0]
+    store.save_conversation(conv)
     st.session_state["conv"] = conv
     st.switch_page(GRANDMA_PAGE)
 
@@ -46,8 +56,13 @@ else:
     st.sidebar.success(f"☁️ Bedrock：{bedrock.model_id()}")
 
 # ---- 主畫面 ----
-st.title("👵 Scam the Scammer")
-st.caption("轉貼可疑訊息 → AI 判斷是否詐騙 → 交給 AI 阿嬤跟詐騙集團周旋、套出收款帳戶 → 彙整成銀行可疑帳戶情資")
+st.title("🕵️ 專員操作台")
+st.caption("登錄詐騙線索 → AI 判斷 → 派臥底阿嬤用誘餌帳號跟詐騙集團周旋、套出收款帳戶 → 彙整成銀行可疑帳戶情資，提供雷神使用")
+st.info("本頁給華南反詐專員使用。民眾端請看左側「阿嬤 民眾LINE」（識詐 LINE bot 的模擬視窗）。", icon="ℹ️")
+
+c_decoy, c_src = st.columns(2)
+c_decoy.selectbox("使用的誘餌帳號", DECOYS, key="decoy_id")
+c_src.selectbox("線索來源", LEAD_SOURCES, key="lead_source")
 
 samples = load_samples()
 if samples:
@@ -57,7 +72,7 @@ if samples:
         col.button(s["label"], on_click=fill_sample, args=(s["text"],), key=f"sample_{s['label']}")
 
 text = st.text_area(
-    "貼上收到的可疑訊息",
+    "貼上詐騙方傳來的第一則訊息",
     key="msg_input",
     height=180,
     placeholder="例如：您好，我是投資老師的助理，保證獲利，加 LINE 領取飆股明牌…",
