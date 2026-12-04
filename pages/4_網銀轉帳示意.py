@@ -11,19 +11,42 @@
 
 from __future__ import annotations
 
+import html
 import os
 
 import httpx
 import streamlit as st
 
-from core import bedrock, risk
+from core import risk
 from core.grandma import safe_markdown as safe_md
+from ui import theme
 
-st.set_page_config(page_title="網銀轉帳示意", page_icon="🏧", layout="centered")
+st.set_page_config(page_title="網銀轉帳示意", layout="centered")
+theme.apply()
+theme.sidebar_mode()
 
 API_RUN_CMD = ".venv/bin/uvicorn api.server:app --port 8000"
 CITIZEN_PAGE = "pages/3_阿嬤_民眾LINE.py"
-RISK_ICON = {risk.LEVEL_HIGH: "🔴", risk.LEVEL_MID: "🟠", risk.LEVEL_LOW: "🟢"}
+# 模擬雷神的動作 → 印章等級（攔阻＝高、提醒＝中、放行＝低）
+ACTION_LEVEL = {"block": risk.LEVEL_HIGH, "warn": risk.LEVEL_MID, "allow": risk.LEVEL_LOW}
+
+# 結果區：左邊一枚放大的印章，右邊是一句清楚的結論；上緣一條等級色的粗線
+VERDICT_CSS = """
+<style>
+.tx-verdict { display: flex; gap: 1.1rem; align-items: flex-start; border-top: 3px solid currentColor;
+  padding: 1rem 0 .4rem; margin-top: .5rem; }
+.tx-verdict .seal .stamp { width: 3.4rem; height: 3.4rem; font-size: 1.7rem; outline-offset: 3px; }
+.tx-verdict .body { color: #14213D; }
+.tx-verdict .headline { font-family: "Noto Serif TC", serif; font-weight: 700; font-size: 1.4rem;
+  line-height: 1.35; margin: 0 0 .3rem; }
+.tx-verdict .headline em { font-style: normal; }
+.tx-verdict .msg { margin: 0; line-height: 1.65; color: #2B3650; }
+.tx-facts { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; margin: .6rem 0 .4rem;
+  font-size: .95rem; }
+.tx-facts dt { color: #5A6578; }
+.tx-facts dd { margin: 0; font-variant-numeric: tabular-nums; }
+</style>
+"""
 
 
 def mock_base() -> str:
@@ -68,17 +91,30 @@ def contact_clerk() -> None:
 def citizen_link() -> None:
     """「讓阿嬤幫你看看」：民眾版阿嬤頁面由另一個模組提供，還沒好的話不要讓這頁壞掉。"""
     try:
-        st.page_link(CITIZEN_PAGE, label="👵 讓阿嬤幫你看看對話")
+        st.page_link(CITIZEN_PAGE, label="讓阿嬤幫你看看對話")
     except Exception:  # noqa: BLE001  頁面不存在時 Streamlit 會丟例外
-        st.caption("👵 讓阿嬤幫你看看對話：在 LINE 搜尋「阿嬤」加好友，把對方的訊息轉傳給阿嬤（示意）。")
+        st.caption("讓阿嬤幫你看看對話：在 LINE 搜尋「阿嬤」加好友，把對方的訊息轉傳給阿嬤（示意）。")
 
 
-# ---- 側邊欄：目前模式＋示範帳號 ----
-if bedrock.is_mock():
-    st.sidebar.warning("🧪 MOCK 模式：不呼叫 Bedrock，回傳假資料")
-else:
-    st.sidebar.success(f"☁️ Bedrock：{bedrock.model_id()}")
+def verdict(action: str, headline: str, message: str, score: int | None = None) -> None:
+    """結果區：等級印章＋結論。headline/message 都會跳脫 HTML。"""
+    level = ACTION_LEVEL.get(action, risk.LEVEL_LOW)
+    color = theme.LEVEL_COLOR.get(level, theme.MUTED)
+    st.markdown(
+        f'<div class="tx-verdict" style="color:{color}" role="status">{theme.seal(level, score)}'
+        f'<div class="body"><p class="headline"><em style="color:{color}">{html.escape(headline)}</em></p>'
+        f'<p class="msg">{html.escape(message)}</p></div></div>',
+        unsafe_allow_html=True,
+    )
 
+
+def facts(rows: list[tuple[str, str]]) -> None:
+    """收款帳戶等欄位：「欄位　數值」兩欄對齊。"""
+    body = "".join(f"<dt>{html.escape(k)}</dt><dd>{html.escape(v)}</dd>" for k, v in rows)
+    st.markdown(f'<dl class="tx-facts">{body}</dl>', unsafe_allow_html=True)
+
+
+# ---- 側邊欄：示範帳號 ----
 st.sidebar.markdown("**示範用帳號**（情資庫風險最高的 3 個）")
 try:
     samples = risk.accounts_with_risk()[:3]
@@ -89,7 +125,7 @@ if not samples:
 for a in samples:
     r = a["risk"]
     st.sidebar.button(
-        f"{RISK_ICON.get(r['level'], '')} {a.get('bank_code') or '???'}-{a['account']}（{r['level']} {r['score']}）",
+        f"{a.get('bank_code') or '???'}-{a['account']}（{theme.level_text(r['level'], r['score'])}）",
         key=f"sample_{a['account']}",
         on_click=fill_sample,
         args=(a.get("bank_code") or "", a["account"]),
@@ -99,10 +135,9 @@ st.sidebar.caption("沒在情資庫的帳號（例如 9999 開頭隨便打）會
 st.sidebar.caption(f"模擬雷神：{mock_base()}")
 
 # ---- 主畫面 ----
-st.error("### ⚠️ 示意畫面，非華南正式系統\n用來展示雷神如何使用「Scam the Scammer」的情資。不使用任何銀行商標，所有資料皆為模擬資料。")
-
-st.title("🏧 網路銀行｜台幣轉帳")
-st.caption("付款帳戶：活期存款 ****-***-1234（示意）　可用餘額 NT$ 1,280,000")
+theme.demo_band("示意畫面，非華南正式系統。用來展示雷神如何使用「Scam the Scammer」的情資；不使用任何銀行商標，所有資料皆為模擬資料。")
+theme.page_header("網路銀行｜台幣轉帳", "付款帳戶：活期存款 ****-***-1234（示意）　可用餘額 NT$ 1,280,000")
+st.markdown(VERDICT_CSS, unsafe_allow_html=True)
 
 with st.form("transfer"):
     bank = st.text_input("轉入銀行代碼", key="tx_bank", max_chars=3, placeholder="例如 822")
@@ -123,7 +158,7 @@ if submitted:
             st.warning(f"輸入有誤：{e}")
         except ConnectionError as e:
             st.error(
-                "#### 🔌 連不到模擬雷神 API\n"
+                "#### 連不到模擬雷神 API\n"
                 f"請操作人員先在專案根目錄啟動 API：\n\n```\n{API_RUN_CMD}\n```\n"
                 f"（目前設定的位址：{mock_base()}）"
             )
@@ -138,17 +173,18 @@ if res:
     r = res.get("risk") or {}
     action = res.get("action")
     types = "、".join(r.get("scam_types") or []) or "—"
-    target = f"{r.get('bank_code') or ''} {r.get('bank_name') or ''}｜{r.get('account')}"
-    st.divider()
+    target = f"{r.get('bank_code') or ''} {r.get('bank_name') or ''}｜{r.get('account')}".strip()
+    amount_text = f"NT$ {int(st.session_state.get('tx_amount', 0)):,}"
+    score = r.get("risk_score")
     if action == "block":
-        st.error(
-            "## 🛑 這筆轉帳已被暫停\n"
-            f"### 收款帳戶疑似詐騙：{safe_md(types)}\n"
-            f"**已有 {r.get('report_count', 0)} 場對話／回報提到這個帳戶。**\n\n"
-            f"{safe_md(res.get('message', ''))}"
-        )
-        st.markdown(f"**收款帳戶：** {safe_md(target)}")
-        st.markdown(f"**風險：** 🔴 {safe_md(str(r.get('risk_level')))}（{r.get('risk_score', 0)} 分）")
+        verdict("block", "這筆轉帳已被暫停", res.get("message", ""), score)
+        facts([
+            ("收款帳戶", target),
+            ("疑似類型", types),
+            ("回報", f"已有 {r.get('report_count', 0)} 場對話／回報提到這個帳戶"),
+            ("風險", theme.level_text(r.get("risk_level"), score)),
+            ("金額", amount_text),
+        ])
         for reason in r.get("risk_reasons") or []:
             st.markdown(f"- {safe_md(reason)}")
         if res.get("in_watchlist"):
@@ -158,27 +194,25 @@ if res:
         c2.button("聯絡行員", use_container_width=True, on_click=contact_clerk)
         citizen_link()
     elif action == "warn":
-        st.warning(
-            "## ⚠️ 請再確認一下\n"
-            f"這個帳戶有可疑回報：**{safe_md(types)}**（{r.get('report_count', 0)} 場對話／回報）\n\n"
-            f"{safe_md(res.get('message', ''))}"
-        )
-        st.markdown(f"**收款帳戶：** {safe_md(target)}")
+        verdict("warn", "請再確認一下", res.get("message", ""), score)
+        facts([
+            ("收款帳戶", target),
+            ("可疑回報", f"{types}（{r.get('report_count', 0)} 場對話／回報）"),
+            ("金額", amount_text),
+        ])
         for reason in r.get("risk_reasons") or []:
             st.markdown(f"- {safe_md(reason)}")
         citizen_link()
         c1, c2 = st.columns(2)
         c1.button("取消轉帳", use_container_width=True, on_click=cancel)
         if c2.button("我確定，繼續轉帳", use_container_width=True):
-            st.success(f"✅ 已轉出 NT$ {int(st.session_state.get('tx_amount', 0)):,}（示意，沒有真的轉帳）")
+            st.success(f"已轉出 {amount_text}（示意，沒有真的轉帳）")
     else:
-        st.success(
-            f"### ✅ 交易安全檢查通過\n{safe_md(res.get('message', ''))}\n\n"
-            f"收款帳戶：{safe_md(target)}　金額：NT$ {int(st.session_state.get('tx_amount', 0)):,}"
-        )
+        verdict("allow", "交易安全檢查通過", res.get("message", ""))
+        facts([("收款帳戶", target), ("金額", amount_text)])
         st.button("確認轉帳", type="primary", use_container_width=True, on_click=lambda: st.session_state.update(
-            tx_result=None, tx_notice="✅ 轉帳完成（示意，沒有真的轉帳）"))
-    st.caption(f"🛡️ {res.get('mock_label', '模擬雷神（示意），非華南正式系統')}｜{r.get('disclaimer', '')}")
+            tx_result=None, tx_notice="轉帳完成（示意，沒有真的轉帳）"))
+    st.caption(f"{res.get('mock_label', '模擬雷神（示意），非華南正式系統')}｜{r.get('disclaimer', '')}")
 
 st.divider()
 st.caption("示意畫面，非華南正式系統。情資僅作為「第二類可疑帳戶」監控參考，不等同警示帳戶（警示帳戶只能由司法警察機關通報）。")

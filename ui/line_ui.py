@@ -8,6 +8,9 @@ messages 格式：[{"role": "...", "content": "文字", "ts": "ISO 時間", "kin
 其中 role == me_role 的訊息畫在右邊（綠色泡泡、已讀＋時間），其他都當成對方（左邊、頭像＋名字、白色泡泡）。
 
 所有訊息內容都當成不可信文字：先把網址去武裝（http → hxxp、www. → www[.]），再跳脫 HTML。
+
+不用 emoji：頭像是「彩色圓形＋一個字」（例如臥底角色的「嬤」「林」、詐騙方的「騙」），
+頁首、頭像、照片／檔案泡泡裡的 emoji 一律去掉（照片泡泡顯示「[截圖]」這類文字）。
 """
 
 from __future__ import annotations
@@ -18,6 +21,31 @@ from datetime import datetime
 from typing import Any
 
 WEEKDAYS = "一二三四五六日"
+
+DEFAULT_AVATAR_COLOR = "#7A8699"
+
+# 常見 emoji 範圍（含國旗、變體選擇符、零寬連接符）；只用在頁首、頭像、照片泡泡這些「介面文字」
+EMOJI_RE = re.compile(
+    "[\U0001F000-\U0001FAFF\U0001F1E6-\U0001F1FF\u2600-\u27BF\u2B00-\u2BFF\u2300-\u23FF"
+    "\uFE0E\uFE0F\u200D\u20E3]"
+)
+
+
+def strip_emoji(text: Any) -> str:
+    """去掉 emoji 並整理多餘空白。"""
+    return re.sub(r"\s{2,}", " ", EMOJI_RE.sub("", str(text))).strip()
+
+
+def avatar_text(avatar: Any, fallback_name: str = "") -> str:
+    """頭像上的字：去掉 emoji 後取前 2 個字；空的就用名字第一個字。"""
+    t = strip_emoji(avatar)[:2]
+    if not t:
+        t = strip_emoji(fallback_name)[:1] or "友"
+    return t
+
+
+def _safe_color(color: str | None) -> str:
+    return color if color and re.fullmatch(r"#[0-9A-Fa-f]{3,8}", color) else DEFAULT_AVATAR_COLOR
 
 # __KEY__ 會被換成 st.container 的 key，讓 CSS 只影響這個聊天室
 _CSS_TEMPLATE = """
@@ -58,7 +86,9 @@ _CSS_TEMPLATE = """
 .st-key-__KEY__ .line-row.me { justify-content: flex-end; }
 .st-key-__KEY__ .line-avatar {
   width: 38px; height: 38px; flex: none; border-radius: 50%;
-  background: #E9EEF6; display: grid; place-items: center; font-size: 21px;
+  background: #7A8699; color: #fff; display: grid; place-items: center;
+  font-size: 16px; font-weight: 700; line-height: 1; letter-spacing: 0;
+  box-shadow: inset 0 0 0 2px rgba(255, 255, 255, .55);
 }
 .st-key-__KEY__ .line-avatar.ghost { visibility: hidden; }
 .st-key-__KEY__ .line-col { display: flex; flex-direction: column; max-width: 72%; }
@@ -180,7 +210,8 @@ def chat_html(
     *,
     me_role: str,
     peer_name: str,
-    peer_avatar: str = "👤",
+    peer_avatar: str = "友",
+    peer_avatar_color: str | None = None,
     header_name: str | None = None,
     typing: str | None = None,
     typing_label: str = "對方輸入中",
@@ -189,13 +220,17 @@ def chat_html(
     """產生 LINE 聊天室 HTML。
 
     me_role：哪個 role 是「我」（右邊綠色泡泡）；其他 role 都畫成對方 peer_name（左邊）。
-    header_name：頁首顯示的名字（預設 = peer_avatar + peer_name）。
+    peer_avatar：頭像上的字（1～2 個字，例如「騙」「嬤」；emoji 會被去掉）。
+    peer_avatar_color：頭像圓形的底色（#RRGGBB）。
+    header_name：頁首顯示的名字（預設 = peer_name）。
     typing："me" / "peer" 時在最後畫「輸入中」的三個點；None 不畫。
     empty_text：沒有訊息時中間顯示的提示（可用 \\n 換行）。
     """
     msgs = messages or []
     if header_name is None:
-        header_name = f"{peer_avatar} {peer_name}"
+        header_name = peer_name
+    header_name = strip_emoji(header_name) or strip_emoji(peer_name)
+    peer_name = strip_emoji(peer_name)
     parts = [
         '<div class="line-header"><span class="back" aria-hidden="true">‹</span>'
         f'<span class="name">{html.escape(header_name)}</span>'
@@ -210,17 +245,21 @@ def chat_html(
     if not msgs and not typing:
         parts.append(f'<div class="line-empty">{safe_html(empty_text)}</div>')
 
-    avatar_html = html.escape(peer_avatar)
+    avatar_html = html.escape(avatar_text(peer_avatar, peer_name))
+    avatar_style = f' style="background:{_safe_color(peer_avatar_color)}"'
     prev_side = None
     for i, m in enumerate(msgs):
         side = "me" if m.get("role") == me_role else "them"
         cont = " cont" if side == prev_side else ""
         prev_side = side
-        body = safe_html(m.get("content", ""))
         photo = " line-photo" if m.get("kind") in ("image", "file") else ""
+        content = m.get("content", "")
+        if photo:  # 照片／檔案泡泡：只留文字標示，例如「[截圖]」
+            content = strip_emoji(content) or ("[截圖]" if m.get("kind") == "image" else "[檔案]")
+        body = safe_html(content)
         when = line_time(m)
         if side == "them":
-            avatar = f'<div class="line-avatar{" ghost" if cont else ""}" aria-hidden="true">{avatar_html}</div>'
+            avatar = f'<div class="line-avatar{" ghost" if cont else ""}" aria-hidden="true"{avatar_style}>{avatar_html}</div>'
             name = "" if cont else f'<div class="line-name">{html.escape(peer_name)}</div>'
             parts.append(
                 f'<div class="line-row them{cont}">{avatar}<div class="line-col">{name}'
@@ -244,7 +283,7 @@ def chat_html(
         )
     elif typing == "peer":
         cont = " cont" if prev_side == "them" else ""
-        avatar = f'<div class="line-avatar{" ghost" if cont else ""}" aria-hidden="true">{avatar_html}</div>'
+        avatar = f'<div class="line-avatar{" ghost" if cont else ""}" aria-hidden="true"{avatar_style}>{avatar_html}</div>'
         name = "" if cont else f'<div class="line-name">{html.escape(peer_name)}</div>'
         parts.append(
             f'<div class="line-row them{cont}">{avatar}<div class="line-col">{name}<div class="line-line">'

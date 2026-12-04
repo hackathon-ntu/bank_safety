@@ -3,7 +3,7 @@
 執行（在專案根目錄）：python tests/test_citizen.py
 最後一行 FAILED: 0 代表全部通過。測試資料寫在暫存資料夾，不會動到 data/intel.json。
 """
-import os, sys, json, time, hashlib, tempfile
+import os, sys, re, json, time, hashlib, tempfile
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,6 +20,12 @@ def check(cond, msg):
     global failed
     print(("PASS " if cond else "FAIL ") + msg)
     failed += 0 if cond else 1
+
+# 常見 emoji 範圍（表情、符號、交通、補充符號、雜項符號、裝飾符號、變體選擇字元、國旗）
+EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D\u2300-\u23FF]")
+def no_emoji(text, msg):
+    found = EMOJI_RE.findall(str(text))
+    check(not found, f"no emoji: {msg} {found}")
 
 samples = {s["label"]: s["text"] for s in json.load(open(os.path.join(ROOT, "data", "sample_messages.json"), encoding="utf-8"))}
 
@@ -63,6 +69,18 @@ r = citizen.check_text(samples["假檢警"], "U-test-2")
 check(citizen.SHORT_INPUT_TIP not in r["reply"], "long input: no short-input tip")
 r = citizen.check_text("   ", "U-test-2")
 check(r["report"] is None and r["judge"] is None and "165" in r["reply"], "empty input: friendly reply, no report")
+
+# 回覆與固定文字都不能有 emoji
+for name in ("WELCOME_MESSAGE", "HOW_TO_SEND", "HOW_TO_SCREENSHOT", "MOCK_IMAGE_REPLY", "IMAGE_FAIL_REPLY",
+             "EMPTY_REPLY", "REMINDER_165", "SHORT_INPUT_TIP"):
+    no_emoji(getattr(citizen, name), name)
+for label, text in samples.items():
+    no_emoji(citizen.check_text(text, "U-emoji")["reply"], f"reply to {label}")
+no_emoji(citizen.check_text("您好，請把帳號給我，我轉帳給你", "U-emoji")["reply"], "uncertain reply")
+no_emoji(citizen.check_text("", "U-emoji")["reply"], "empty reply")
+check(all(w in citizen.WELCOME_MESSAGE for w in ("長輩", "學生", "上班族")), "welcome speaks to different people")
+r = citizen.check_text("同學你好，提供帳戶一個月租金 2 萬，只要提供提款卡和密碼就好，加賴 @demo_rent_acct", "U-emoji")
+check("人頭帳戶" in r["reply"], "假求職 reply warns about 人頭帳戶")
 
 # _plain_reason / defang_text
 check(citizen.defang_text("看 https://a.example/x 和 www.b.com 還有 c.example") == "看 hxxps://a[.]example/x 和 www[.]b[.]com 還有 c[.]example",
@@ -178,7 +196,7 @@ os.environ["MOCK_LLM"] = "1"
 # ---- 6. 共用 LINE 聊天室元件 ----
 h = line_ui.chat_html([{"role": "a", "content": "<b>x</b> https://evil.example www.x.com", "ts": "2026-12-01T09:05:00"},
                        {"role": "b", "content": "hi", "ts": "2026-12-01T15:20:00"}],
-                      me_role="a", peer_name="阿嬤", peer_avatar="👵", typing="peer")
+                      me_role="a", peer_name="阿嬤", peer_avatar="嬤", typing="peer")
 check("<b>x</b>" not in h and "&lt;b&gt;" in h and "https://" not in h and "hxxps://" in h and "www[.]x.com" in h, "chat html escaped + defanged")
 check("已讀" in h and "上午 9:05" in h and "下午 3:20" in h and "line-typing" in h, "read receipt, LINE time, typing")
 check(".st-key-room1 " in line_ui.line_css("room1") and "#8DABD8" in line_ui.line_css("room1"), "CSS scoped to container key")
@@ -195,35 +213,71 @@ PAGE = os.path.join(ROOT, "pages/3_阿嬤_民眾LINE.py")
 at = AppTest.from_file(PAGE, default_timeout=30)
 at.run()
 check(not at.exception, f"citizen page loads {at.exception}")
-check(at.sidebar.warning and "MOCK" in at.sidebar.warning[0].value, "mock badge shown")
+check(any("MOCK" in m.value or "模擬模式" in m.value for m in [*at.sidebar.warning, *at.sidebar.markdown]), "mock mode chip shown in sidebar")
 chat = at.session_state["citizen_chat"]
 check(len(chat) == 1 and chat[0]["role"] == "grandma" and chat[0]["content"] == citizen.WELCOME_MESSAGE, "welcome message on first load")
 page_md = " ".join(m.value for m in at.markdown)
 check("三種傳法" in page_md, "welcome message rendered")
-check(any("Messaging API" in c.value for c in at.caption), "simulated LINE caption")
+check("Messaging API" in page_md, "simulated LINE subtitle")
+check("嬤" in page_md and "line-header" in page_md, "LINE window rendered with text avatar")
 labels = {b.label for b in at.button}
-check({"幫我看這則訊息", "怎麼截圖？"} <= labels and "送出" in labels, "rich menu + send buttons")
+check({"幫我看這則訊息", "怎麼截圖", "清除聊天紀錄"} <= labels and "送出" in labels, "rich menu + send + clear buttons")
+check(any("打給 165" == l.label for l in at.get("link_button")), "165 link label")
+
+# 分組情境：至少 6 種常被騙的對象，健保退費新手法 ≥3 則，另有一則正常訊息
+import ast
+_src = open(PAGE, encoding="utf-8").read()
+_groups = ast.literal_eval(re.search(r"SAMPLE_GROUPS: .*?= (\[.*?\n\])\n", _src, re.S).group(1))
+_who = [g[1] for g in _groups]
+target_groups = [g for g in _groups if g[0] not in ("nhi", "normal")]
+check(len(target_groups) >= 6, f"samples cover ≥6 target groups {_who}")
+check({"長輩", "退休族", "上班族", "大學生", "家庭主婦", "交友軟體使用者"} <= set(_who), f"named target groups {_who}")
+check(len({g[0]: g for g in _groups}["nhi"][3]) >= 3, "≥3 健保退費 samples")
+_all_text = " ".join(t for g in _groups for _, t in g[3])
+_accts = re.findall(r"\d{3}-(\d{10,16})", _all_text)
+check(_accts and all(a.startswith("9999") for a in _accts), f"sample accounts all 9999… {_accts}")
+check(all(p.startswith("0900-000-0") for p in re.findall(r"09\d{2}-\d{3}-\d{3}", _all_text)), "sample phones 0900-000-0xx")
+check(all(u.endswith(".example") for u in re.findall(r"https?://([^/\s]+)", _all_text)), "sample URLs use .example")
+check(all(l.startswith("@demo_") for l in re.findall(r"@\w+", _all_text)), "sample LINE IDs @demo_")
+sample_keys = {b.key for b in at.button if (b.key or "").startswith("sample_")}
+check(len(sample_keys) == sum(len(g[3]) for g in _groups), f"every sample has a button ({len(sample_keys)})")
+no_emoji(page_md, "pages/3 markdown")
+no_emoji(" ".join(b.label for b in at.button), "pages/3 buttons")
+no_emoji(" ".join(c.value for c in at.caption), "pages/3 captions")
+no_emoji(" ".join(e.label for e in at.expander), "pages/3 expander")
 check(any(getattr(l, "proto", None) and "tel:165" in str(l.proto) for l in at.get("link_button")), "165 tel link")
 n_rep = len(store.list_reports())
-btn(at, "假投資").click().run()
+at.button(key="sample_retiree_0").click().run()
 check(not at.exception, f"sample click ok {at.exception}")
 chat = at.session_state["citizen_chat"]
 check([m["role"] for m in chat[-2:]] == ["citizen", "grandma"] and "不要匯錢" in chat[-1]["content"], "阿嬤 replies to sample")
 check(len(store.list_reports()) == n_rep + 1, "sample saved as citizen report")
 ids_before = {rp["id"] for rp in store.list_reports()}
-for i in (3, 4, 5):
-    at.button(key=f"sample_{i}").click().run()
+for i in (0, 1, 2):
+    at.button(key=f"sample_nhi_{i}").click().run()
 new_reports = [rp for rp in store.list_reports() if rp["id"] not in ids_before]
 check(len(new_reports) == 3 and all(rp["judge"]["scam_type"] == "其他詐騙" for rp in new_reports),
       f"3 new-pattern samples judged 其他詐騙 (candidates) {[rp['judge']['scam_type'] for rp in new_reports]}")
-btn(at, "怎麼截圖？").click().run()
+btn(at, "怎麼截圖").click().run()
 check(at.session_state["citizen_chat"][-1]["content"] == citizen.HOW_TO_SCREENSHOT, "rich menu screenshot tutorial")
 at.text_area(key="citizen_input").input("你好")
 btn(at, "送出").click().run()
 check(citizen.SHORT_INPUT_TIP in at.session_state["citizen_chat"][-1]["content"], "typed message answered")
 page_md = " ".join(m.value for m in at.markdown)
 check("https://nhi-refund" not in page_md, "no raw URL on the page")
-btn(at, "🧹 清除聊天紀錄").click().run()
+# 每一組情境都能點、阿嬤都回覆，回覆沒有 emoji；正常訊息不會被說成詐騙
+for gid, who, _, items in _groups:
+    for i in range(len(items)):
+        at.button(key=f"sample_{gid}_{i}").click().run()
+        reply = at.session_state["citizen_chat"][-1]
+        check(not at.exception and reply["role"] == "grandma" and "165" in reply["content"], f"sample {gid}_{i} answered")
+        no_emoji(reply["content"], f"reply to sample {gid}_{i}")
+        if gid == "normal":
+            check("不要匯錢" not in reply["content"] and "不能保證" in reply["content"], "normal sample not called scam")
+        elif gid != "nhi":
+            check("不要匯錢" in reply["content"], f"scam sample {gid}_{i} flagged")
+no_emoji(" ".join(m.value for m in at.markdown), "pages/3 markdown after replies")
+btn(at, "清除聊天紀錄").click().run()
 check(len(at.session_state["citizen_chat"]) == 1, "reset chat back to welcome")
 
 print("\nFAILED:", failed)

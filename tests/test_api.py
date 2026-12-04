@@ -200,6 +200,17 @@ def run_transfer(bank, account, amount=50000):
 def texts(at):
     return " ".join(e.value for e in [*at.error, *at.warning, *at.success, *at.info, *at.markdown, *at.caption])
 
+import re
+EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D\u2300-\u23FF]")
+def no_emoji(at, msg):
+    shown = texts(at) + " ".join(b.label for b in at.button) + " ".join(m.value for m in [*at.sidebar.markdown, *at.sidebar.warning]) \
+        + " ".join(b.label for b in at.sidebar.button)
+    found = EMOJI_RE.findall(shown)
+    check(not found, f"頁面沒有 emoji：{msg} {found}")
+
+# API 文件與描述也不放 emoji
+check(not EMOJI_RE.search(json.dumps(app.openapi(), ensure_ascii=False)), "OpenAPI 文件沒有 emoji")
+
 # API 沒開
 os.environ["RAYTHEON_MOCK_BASE"] = "http://127.0.0.1:9"
 at = run_transfer("822", MID2)
@@ -207,6 +218,8 @@ check(not at.exception, f"API 沒開時頁面不當掉 {at.exception}")
 check("uvicorn api.server:app --port 8000" in texts(at), "API 沒開 → 提示啟動指令")
 check("示意畫面，非華南正式系統" in texts(at), "示意畫面標示")
 check(len(at.sidebar.button) == 3, f"側邊欄 3 個示範帳號（{len(at.sidebar.button)}）")
+check(any("MOCK" in m.value or "模擬模式" in m.value for m in [*at.sidebar.warning, *at.sidebar.markdown]), "側邊欄模式提示")
+no_emoji(at, "API 沒開")
 
 # 把頁面的 httpx.post 導到 TestClient
 os.environ["RAYTHEON_MOCK_BASE"] = "http://mock.example"
@@ -219,6 +232,8 @@ try:
     labels = [b.label for b in at.button]
     check(not at.exception and "這筆轉帳已被暫停" in t and "場對話" in t, "頁面 block → 紅色警示")
     check("取消轉帳" in labels and "聯絡行員" in labels, f"block 按鈕 {labels}")
+    check('aria-label="風險高"' in t and "tx-verdict" in t, "block → 高 印章")
+    no_emoji(at, "block")
     at.button[labels.index("取消轉帳")].click().run()
     check("已取消這筆轉帳" in texts(at), "取消轉帳")
 
@@ -226,12 +241,18 @@ try:
     at = run_transfer("812", MID2)
     t = texts(at)
     check(not at.exception and "請再確認一下" in t, f"頁面 warn → 黃色提醒 {at.exception}")
+    check('aria-label="風險中"' in t, "warn → 中 印章")
+    check(any("讓阿嬤幫你看看對話" in str(l.proto) for l in at.get("page_link"))
+          or "讓阿嬤幫你看看對話" in t, "warn → 讓阿嬤幫你看看對話")
+    no_emoji(at, "warn")
     labels = [b.label for b in at.button]
     at.button[labels.index("我確定，繼續轉帳")].click().run()
     check("已轉出" in texts(at), "warn 可以繼續轉帳")
 
     at = run_transfer("008", UNKNOWN)
     check(not at.exception and "交易安全檢查通過" in texts(at), "頁面 allow → 通過")
+    check('aria-label="風險低"' in texts(at), "allow → 低 印章")
+    no_emoji(at, "allow")
 
     at = AppTest.from_file(PAGE, default_timeout=30).run()
     at.sidebar.button[0].click().run()

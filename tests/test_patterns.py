@@ -3,7 +3,7 @@
 執行（在專案根目錄）：python tests/test_patterns.py
 最後一行 FAILED: 0 代表全部通過。測試資料寫在暫存資料夾，不會動到 data/intel.json。所有資料皆為假資料。
 """
-import os, sys, tempfile
+import os, re, sys, tempfile
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -14,6 +14,7 @@ os.environ["INTEL_PATH"] = os.path.join(tempfile.mkdtemp(), "intel.json")
 os.environ["ADMIN_PASSWORD"] = ""
 
 from core import bedrock, patterns, store
+from core.personas import get_persona
 
 failed = 0
 def check(cond, msg):
@@ -136,13 +137,18 @@ bk = AppTest.from_file(BACKEND, default_timeout=30)
 bk.run()
 check(not bk.exception, f"backend loads with reports/patterns {bk.exception}")
 labels = [t.label for t in bk.tabs]
-check(all(x in labels for x in ["📞 電話", "🙋 民眾回報", "🧩 新型手法", "⚡ 雷神串接"]), f"new tabs {labels}")
+check(labels == ["可疑帳戶", "LINE ID", "網址", "電話", "民眾回報", "新型手法", "雷神串接"], f"tabs without emoji {labels}")
 check(bk.selectbox(key="selected_account").value == top, "top account still selected by default")
 df = bk.dataframe[0].value
 check({"風險", "民眾回報", "雷神", "被回報次數"} <= set(df.columns), f"account list columns {list(df.columns)}")
-check(str(df["風險"].iloc[0]).split()[0] in ("🔴", "🟠", "🟢"), f"risk label {df['風險'].iloc[0]}")
+check(re.fullmatch(r"[高中低] \d+", str(df["風險"].iloc[0])) is not None, f"risk label as text {df['風險'].iloc[0]}")
+check(str(df["狀態"].iloc[0]) in store.ACCOUNT_STATUSES, f"status as plain text {df['狀態'].iloc[0]}")
 page_md = " ".join(md.value for md in bk.markdown)
-check("⚠️ 風險" in page_md and "📞 電話" in page_md and "⚡ 雷神" in page_md, "account detail shows risk/phone/raytheon rows")
+check(all(f"| {k} |" in page_md for k in ("風險", "電話", "雷神", "審核狀態")), "account detail shows risk/phone/raytheon rows")
+check('class="seal' in page_md and 'aria-label="風險' in page_md, "detail view shows the risk seal")
+check({"列入第二類監控", "排除（誤報）"} <= {b.label for b in bk.button}, "review buttons without emoji")
+check(any(get_persona(c.get("persona_id"))["name"] in e.label for c in store.list_conversations() for e in bk.expander),
+      "evidence expander shows the undercover persona name")
 check(any(rep_top["id"] in e.label for e in bk.expander), "report expander under conversation evidence")
 check(any("@demo_report01" in md.value or "demo\\_report01" in md.value for md in bk.markdown)
       or any("demo_report01" in md.value for md in bk.markdown), "report intel shown in 民眾回報 tab")
@@ -151,22 +157,22 @@ check("localhost:8000/docs" not in page_md and any("localhost:8000/docs" in c.va
 check(any("候選新手法" in c.value for c in bk.caption), "candidate count caption")
 
 # 轉成誘餌目標
-promote = [b for b in bk.button if b.label == "🎯 轉成誘餌目標"]
+promote = [b for b in bk.button if b.label == "轉成誘餌目標"]
 check(len(promote) == len(store.list_reports()), f"one promote button per report ({len(promote)})")
 promote[0].click().run()
 first = store.list_reports()[0]
 check(not bk.exception and first["promoted"], "promote button marks report promoted")
-check(len([b for b in bk.button if b.label == "🎯 轉成誘餌目標"]) == len(store.list_reports()) - 1, "promoted report has no button")
+check(len([b for b in bk.button if b.label == "轉成誘餌目標"]) == len(store.list_reports()) - 1, "promoted report has no button")
 check(any("已轉成誘餌目標" in md.value for md in bk.markdown), "promoted report labelled")
 check(any("誘餌目標" in s.value for s in bk.success), "promote flash")
 
 # 新型手法：分析、確認
-btn(bk, "🔍 分析新型手法").click().run()
+btn(bk, "分析新型手法").click().run()
 check(not bk.exception and any("分析完成" in s.value for s in bk.success), "analyze button + flash")
 check(any("ETC" in md.value for md in bk.markdown), "pattern card rendered")
-btn(bk, "✅ 確認為新手法").click().run()
+btn(bk, "確認為新手法").click().run()
 check(not bk.exception and store.list_patterns()[0]["status"] == store.PATTERN_CONFIRMED, "confirm button persists")
-check("✅ 確認為新手法" not in [b.label for b in bk.button], "confirmed card hides buttons")
+check("確認為新手法" not in [b.label for b in bk.button], "confirmed card hides buttons")
 
 # 雷神串接：設控結果＋轉帳查詢紀錄
 store.set_raytheon_decision(top, "已設控", "模擬雷神自動設控")
@@ -177,6 +183,48 @@ check(str(bk.dataframe[0].value["雷神"].iloc[0]) == "已設控", "account list
 frames = [d.value for d in bk.dataframe]
 check(any("處置" in f.columns and "攔阻" in f["處置"].tolist() for f in frames), "transfer checks table")
 check(any("回傳時間" in f.columns for f in frames), "raytheon decisions table")
+
+# ---- 6. 不用 emoji：後台與首頁的文字、按鈕、分頁、表格都不能出現 emoji ----
+EMOJI = re.compile("[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U00002B00-\U00002BFF\U0000FE0F\U0000200D]")
+store.add_report(user_hash="user-x", input_type="image", redacted_text="截圖回報", judge=NOVEL, intel={})
+bk.run()
+texts = ([md.value for md in bk.markdown] + [c.value for c in bk.caption] + [b.label for b in bk.button]
+         + [t.label for t in bk.tabs] + [e.label for e in bk.expander] + [m.label for m in bk.metric]
+         + [i.value for i in bk.info] + [s.value for s in bk.success] + [w.value for w in bk.sidebar.warning]
+         + [x.label for x in bk.selectbox] + [str(o) for x in bk.selectbox for o in x.options]
+         + [str(v) for d in bk.dataframe for v in d.value.astype(str).values.ravel()]
+         + [str(c) for d in bk.dataframe for c in d.value.columns])
+# 詐騙方訊息本身可能帶 emoji（資料，不是介面），只抓資料裡沒有的 emoji
+import json
+data_emoji = set(EMOJI.findall(json.dumps(store.load(), ensure_ascii=False)))
+bad = [t for t in texts if set(EMOJI.findall(t)) - data_emoji]
+check(not bk.exception and not bad, f"no emoji in backend UI {bad[:3]}")
+for path in (BACKEND, os.path.join(ROOT, "app.py")):
+    src = open(path, encoding="utf-8").read()
+    check(not EMOJI.search(src), f"no emoji in source {os.path.basename(path)} {EMOJI.findall(src)[:5]}")
+
+home = AppTest.from_file(os.path.join(ROOT, "app.py"), default_timeout=30)
+home.run()
+btn(home, "假投資").click().run()
+btn(home, "AI 判斷").click().run()
+home_texts = ([md.value for md in home.markdown] + [c.value for c in home.caption] + [b.label for b in home.button]
+              + [e.value for e in home.error] + [str(o) for x in home.selectbox for o in x.options])
+check(not home.exception and not [t for t in home_texts if EMOJI.search(t)], "no emoji in home UI")
+check('class="seal' in " ".join(md.value for md in home.markdown), "home judge result shows the risk seal")
+from core.personas import PERSONAS
+decoys = home.selectbox(key="decoy_id")
+check(len(decoys.options) == len(PERSONAS)
+      and all(any(p["name"] in o for o in decoys.options) for p in PERSONAS.values()),
+      f"one decoy account per persona {decoys.options}")
+decoys.set_value("誘餌帳號 C").run()
+check(PERSONAS[list(PERSONAS)[2]]["profile"] in " ".join(md.value for md in home.markdown), "selected persona profile shown")
+n0 = len(store.list_conversations())
+btn(home, "派臥底角色接手").click().run()
+conv = home.session_state["conv"]
+saved_conv = store.get_conversation(conv["id"])
+check(conv["persona_id"] == list(PERSONAS)[2] and saved_conv and saved_conv.get("persona_id") == list(PERSONAS)[2]
+      and saved_conv.get("decoy_id") == "誘餌帳號 C" and len(store.list_conversations()) == n0 + 1,
+      f"hand-off stores decoy_id + persona_id {conv.get('decoy_id')} {conv.get('persona_id')}")
 
 print("\nFAILED:", failed)
 sys.exit(1 if failed else 0)

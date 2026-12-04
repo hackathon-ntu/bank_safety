@@ -1,11 +1,12 @@
-"""銀行情資後台：把阿嬤套出來的收款帳戶、LINE ID、網址彙整成「第二類可疑帳戶」監控情資。
+"""銀行情資後台：把臥底角色套出來的收款帳戶、LINE ID、網址彙整成「第二類可疑帳戶」監控情資。
 
-- 可疑帳戶依風險分數排序（core/risk.py：臥底阿嬤對話、誘餌帳號數、民眾回報、關聯已監控實體、時間權重）
-- 情資來源：臥底阿嬤與詐騙方的對話（高可信）＋ 民眾回報（阿嬤識詐 bot，低權重，可「轉成誘餌目標」）
+- 可疑帳戶依風險分數排序（core/risk.py：臥底對話、誘餌帳號數、民眾回報、關聯已監控實體、時間權重）
+- 情資來源：臥底角色與詐騙方的對話（高可信）＋ 民眾回報（識詐 LINE bot，低權重，可「轉成誘餌目標」）
 - 其他分頁：LINE ID／網址／電話、民眾回報、新型手法（core/patterns.py）、雷神串接（API 與轉帳查詢紀錄）
 - 點選帳戶可看關聯情資與對話證據，並由審核人員決定：列入第二類監控／排除誤報／改回待審核
 - 網址一律去活化（hxxp、[.]）顯示，不做成可點的連結
-- 已排除（誤報）的帳戶又被另一場對話回報時，會自動回到待審核並標上 ♻️
+- 已排除（誤報）的帳戶又被另一場對話回報時，會自動回到待審核並註記「重新開啟」
+- 視覺：共用 ui/theme.py（風險用印章「高／中／低」，不用 emoji）
 - 資料管理（載入 demo／清空／下載）：有設環境變數 ADMIN_PASSWORD 時要先輸入管理密碼
 
 ※ 第二類可疑帳戶監控情資 ≠ 警示帳戶（警示帳戶只能由司法警察機關通報）。所有資料皆為模擬資料。
@@ -14,6 +15,7 @@
 from __future__ import annotations
 
 import hmac
+import html
 import json
 import os
 import re
@@ -23,20 +25,16 @@ import streamlit as st
 from core import bedrock, patterns, risk, store
 from core.grandma import defang_url
 from core.grandma import safe_markdown as safe_md
+from core.personas import get_persona
 from core.phones import format_phone
+from ui import theme
 
-st.set_page_config(page_title="銀行情資後台", page_icon="🏦", layout="wide")
+st.set_page_config(page_title="銀行情資後台", layout="wide")
+theme.apply()
+theme.sidebar_mode()
 
-if bedrock.is_mock():
-    st.sidebar.warning("🧪 MOCK 模式：不呼叫 Bedrock，回傳假資料")
-else:
-    st.sidebar.success(f"☁️ Bedrock：{bedrock.model_id()}")
-
-STATUS_ICON = {store.STATUS_PENDING: "🟡", store.STATUS_MONITORED: "🔴", store.STATUS_DISMISSED: "⚪"}
-ORIGIN_LABEL = {store.ORIGIN_SIMULATOR: "🤖 模擬對打", store.ORIGIN_MANUAL: "🧑 真人輸入"}
-RISK_ICON = {risk.LEVEL_HIGH: "🔴", risk.LEVEL_MID: "🟠", risk.LEVEL_LOW: "🟢"}
-INPUT_LABEL = {"text": "📝 文字", "image": "🖼️ 截圖", "file": "📎 檔案"}
-PATTERN_ICON = {store.PATTERN_CANDIDATE: "🟡", store.PATTERN_CONFIRMED: "✅", store.PATTERN_REJECTED: "⚪"}
+ORIGIN_LABEL = {store.ORIGIN_SIMULATOR: "模擬對打", store.ORIGIN_MANUAL: "臥底對話"}
+INPUT_LABEL = {"text": "文字", "image": "截圖", "file": "檔案"}
 API_DOCS_URL = "http://localhost:8000/docs"
 API_RUN_CMD = ".venv/bin/uvicorn api.server:app --port 8000"
 
@@ -51,9 +49,14 @@ def short_time(ts: str | None) -> str:
 
 
 def risk_label(acc: dict) -> str:
-    """🔴 高 86"""
+    """表格用的純文字風險：高 86"""
     r = acc.get("risk") or {}
-    return f"{RISK_ICON.get(r.get('level'), '')} {r.get('level', '—')} {r.get('score', 0)}"
+    return theme.level_text(r.get("level"), r.get("score", 0))
+
+
+def risk_seal(acc: dict, *, small: bool = False) -> str:
+    r = acc.get("risk") or {}
+    return theme.seal(r.get("level"), r.get("score", 0), small=small)
 
 
 def scammer_turns(conv: dict) -> int:
@@ -64,7 +67,7 @@ def reopened_note(acc: dict) -> str:
     """曾被排除、後來又被另一場對話回報而重新開啟的帳戶 → 給審核人員看的備註；沒有就回傳空字串。"""
     if not acc.get("reopened_at"):
         return ""
-    return f"♻️ 曾排除（誤報），{short_time(acc['reopened_at'])} 因再次被回報重新開啟"
+    return f"曾排除（誤報），{short_time(acc['reopened_at'])} 因再次被回報重新開啟"
 
 
 def admin_password() -> str:
@@ -77,9 +80,9 @@ def password_ok(entered: str) -> bool:
     return hmac.compare_digest(entered.strip().encode("utf-8"), admin_password().encode("utf-8"))
 
 
-st.title("🏦 銀行情資後台")
+theme.page_header("銀行情資後台")
 st.caption(
-    "第二類可疑帳戶監控情資：由臥底阿嬤與詐騙方的對話、以及民眾回報（低權重）自動彙整，依風險分數排序，需經人工審核。"
+    "第二類可疑帳戶監控情資：由臥底角色與詐騙方的對話、以及民眾回報（低權重）自動彙整，依風險分數排序，需經人工審核。"
     "**這不是警示帳戶**（警示帳戶只能由司法警察機關通報）。所有資料皆為模擬資料。"
 )
 
@@ -114,10 +117,10 @@ k5.metric("平均拖延回合", f"{sum(turns) / len(turns):.1f}" if turns else "
           help="每場對話詐騙方平均講了幾句（含第一則訊息）")
 
 if not conversations:
-    st.info("目前還沒有情資。可以到「阿嬤對話」頁和阿嬤對話，或在下方「資料管理」載入 demo 資料。")
+    st.info("目前還沒有情資。可以到「臥底對話」頁派臥底角色接手，或在下方「資料管理」載入 demo 資料。")
 
 tab_acc, tab_line, tab_url, tab_phone, tab_report, tab_pattern, tab_ray = st.tabs(
-    ["💳 可疑帳戶", "💬 LINE ID", "🔗 網址", "📞 電話", "🙋 民眾回報", "🧩 新型手法", "⚡ 雷神串接"]
+    ["可疑帳戶", "LINE ID", "網址", "電話", "民眾回報", "新型手法", "雷神串接"]
 )
 
 # ---------------------------------------------------------------------------
@@ -133,7 +136,7 @@ with tab_acc:
         st.dataframe(
             [
                 {
-                    "狀態": f"{STATUS_ICON.get(a.get('status'), '')} {a.get('status')}",
+                    "狀態": a.get("status"),
                     "風險": risk_label(a),
                     "備註": reopened_note(a) or "—",
                     "被回報次數": a.get("count", 0),
@@ -158,45 +161,53 @@ with tab_acc:
             },
         )
 
-        st.subheader("🔎 帳戶明細與審核")
+        theme.section("帳戶明細與審核")
         by_account = {a["account"]: a for a in shown}
         selected = st.selectbox(
             "選擇帳戶",
             list(by_account),
             format_func=lambda k: (
-                f"{STATUS_ICON.get(by_account[k].get('status'), '')} {k}"
-                f"（{by_account[k].get('bank_name') or '銀行未知'}）· 風險 {risk_label(by_account[k])}"
-                f" · 被 {by_account[k].get('count', 0)} 場對話回報"
-                + ("　♻️ 重新開啟" if by_account[k].get("reopened_at") else "")
+                f"{k}（{by_account[k].get('bank_name') or '銀行未知'}）・風險 {risk_label(by_account[k])}"
+                f"・被 {by_account[k].get('count', 0)} 場對話回報・{by_account[k].get('status')}"
+                + ("・重新開啟" if by_account[k].get("reopened_at") else "")
             ),
             key="selected_account",
         )
         acc = by_account[selected]
 
+        # 明細抬頭：帳號＋風險印章（整頁唯一的視覺重點）
+        st.markdown(
+            f'<div style="display:flex;align-items:center;gap:1rem;margin:.4rem 0 .8rem;">{risk_seal(acc)}'
+            f'<span class="tabular" style="font-family:\'Noto Serif TC\',serif;font-size:1.25rem;font-weight:600;">'
+            f'{html.escape(selected)}</span>'
+            f'<span style="color:{theme.MUTED};">{html.escape(acc.get("bank_name") or "銀行未知")}・{html.escape(str(acc.get("status")))}</span></div>',
+            unsafe_allow_html=True,
+        )
+
         info, actions = st.columns([3, 1], gap="large")
         with info:
             bank = f"{acc['bank_code']}（{acc.get('bank_name', '')}）" if acc.get("bank_code") else "—"
             rows = [
-                ("🏦 銀行", bank),
-                ("💳 帳號", code_span(acc["account"])),
-                ("⚠️ 風險", f"{risk_label(acc)}｜" + "；".join(safe_md(r) for r in acc["risk"]["reasons"])),
-                ("👤 戶名", "、".join(code_span(n) for n in acc.get("account_names") or []) or "—"),
-                ("🎭 詐騙類型", "、".join(acc.get("scam_types") or []) or "—"),
-                ("🧩 話術手法", "、".join(code_span(t) for t in acc.get("tactics") or []) or "—"),
-                ("📞 電話", "、".join(code_span(format_phone(p)) for p in acc.get("phones") or []) or "—"),
-                ("🙋 民眾回報", f"{len(acc.get('report_ids') or [])} 筆（{acc['risk']['public_reporters']} 位民眾）"),
-                ("⚡ 雷神", (
+                ("銀行", bank),
+                ("帳號", code_span(acc["account"])),
+                ("風險", f"{risk_label(acc)}｜" + "；".join(safe_md(r) for r in acc["risk"]["reasons"])),
+                ("戶名", "、".join(code_span(n) for n in acc.get("account_names") or []) or "—"),
+                ("詐騙類型", "、".join(acc.get("scam_types") or []) or "—"),
+                ("話術手法", "、".join(code_span(t) for t in acc.get("tactics") or []) or "—"),
+                ("電話", "、".join(code_span(format_phone(p)) for p in acc.get("phones") or []) or "—"),
+                ("民眾回報", f"{len(acc.get('report_ids') or [])} 筆（{acc['risk']['public_reporters']} 位民眾）"),
+                ("雷神", (
                     f"{acc['raytheon_status']}"
                     + (f"｜{safe_md(acc['raytheon_note'])}" if acc.get("raytheon_note") else "")
                     + (f"（{short_time(acc.get('raytheon_updated_at'))} 回傳）" if acc.get("raytheon_updated_at") else "")
                 ) if acc.get("raytheon_status") else "—"),
-                ("📅 首次／最後出現", f"{short_time(acc.get('first_seen'))} ／ {short_time(acc.get('last_seen'))}"),
-                ("📋 審核狀態", f"{STATUS_ICON.get(acc.get('status'), '')} {acc.get('status')}"
+                ("首次／最後出現", f"{short_time(acc.get('first_seen'))} ／ {short_time(acc.get('last_seen'))}"),
+                ("審核狀態", f"{acc.get('status')}"
                  + (f"（{short_time(acc.get('status_updated_at'))} 更新）" if acc.get("status_updated_at") else "")),
             ]
             if acc.get("reopened_at"):
                 rows.append((
-                    "♻️ 重新開啟",
+                    "重新開啟",
                     f"曾於 {short_time(acc.get('dismissed_at'))} 排除（誤報），"
                     f"{short_time(acc['reopened_at'])} 因對話 {code_span(acc.get('reopened_by') or '—')} 再次回報，自動改回待審核",
                 ))
@@ -206,25 +217,25 @@ with tab_acc:
             links = []
             for lid in acc.get("line_ids") or []:
                 others = [x for x in db["line_ids"].get(lid.lower(), {}).get("accounts", []) if x and x != selected]
-                links.append(f"- 💬 LINE {code_span(lid)}" + (f"　↔ 也關聯到帳戶 {'、'.join(code_span(o) for o in others)}" if others else ""))
+                links.append(f"- LINE {code_span(lid)}" + (f"　→ 也關聯到帳戶 {'、'.join(code_span(o) for o in others)}" if others else ""))
             for url in acc.get("urls") or []:
                 others = [x for x in db["urls"].get(url.lower(), {}).get("accounts", []) if x and x != selected]
-                links.append(f"- 🔗 {code_span(defang_url(url))}" + (f"　↔ 也關聯到帳戶 {'、'.join(code_span(o) for o in others)}" if others else ""))
+                links.append(f"- 網址 {code_span(defang_url(url))}" + (f"　→ 也關聯到帳戶 {'、'.join(code_span(o) for o in others)}" if others else ""))
             for phone in acc.get("phones") or []:
                 others = [x for x in db["phones"].get(phone, {}).get("accounts", []) if x and x != selected]
-                links.append(f"- 📞 {code_span(format_phone(phone))}" + (f"　↔ 也關聯到帳戶 {'、'.join(code_span(o) for o in others)}" if others else ""))
-            st.markdown("**🕸️ 關聯情資**")
+                links.append(f"- 電話 {code_span(format_phone(phone))}" + (f"　→ 也關聯到帳戶 {'、'.join(code_span(o) for o in others)}" if others else ""))
+            theme.section("關聯情資")
             st.markdown("\n".join(links) if links else "—")
 
         with actions:
-            st.markdown("**審核動作**")
+            theme.section("審核動作")
             status = acc.get("status")
             new_status = None
-            if status != store.STATUS_MONITORED and st.button("🚨 列入第二類監控", type="primary", width="stretch"):
+            if status != store.STATUS_MONITORED and st.button("列入第二類監控", type="primary", width="stretch"):
                 new_status = store.STATUS_MONITORED
-            if status != store.STATUS_DISMISSED and st.button("✅ 排除（誤報）", width="stretch"):
+            if status != store.STATUS_DISMISSED and st.button("排除（誤報）", width="stretch"):
                 new_status = store.STATUS_DISMISSED
-            if status != store.STATUS_PENDING and st.button("↩️ 改回待審核", width="stretch"):
+            if status != store.STATUS_PENDING and st.button("改回待審核", width="stretch"):
                 new_status = store.STATUS_PENDING
             if new_status:
                 store.set_account_status(selected, new_status)
@@ -234,16 +245,18 @@ with tab_acc:
 
         # 對話證據：每一場回報過這個帳戶的對話
         conv_ids = acc.get("conversation_ids") or []
-        st.markdown(f"**📂 對話證據（{len(conv_ids)} 場）**　提到此帳號的訊息會標上 📌")
+        theme.section(f"對話證據（{len(conv_ids)} 場）")
+        st.caption("提到此帳號的訊息會加粗並標上「提及此帳號」。")
         for i, cid in enumerate(conv_ids):
             conv = conversations.get(cid)
             if conv is None:
                 st.caption(f"找不到對話 {cid}（可能已被清除）")
                 continue
             judge = conv.get("judge") or {}
+            persona = get_persona(conv.get("persona_id"))
             title = (
                 f"{ORIGIN_LABEL.get(conv.get('origin'), ORIGIN_LABEL[store.ORIGIN_MANUAL])}｜"
-                f"{short_time(conv.get('created_at'))}｜{judge.get('scam_type') or '類型未知'}｜"
+                f"{short_time(conv.get('created_at'))}｜{persona['name']}｜{judge.get('scam_type') or '類型未知'}｜"
                 f"{scammer_turns(conv)} 回合｜{conv.get('status')}｜{cid}"
             )
             with st.expander(title, expanded=(i == 0)):
@@ -252,18 +265,19 @@ with tab_acc:
                     mentions = selected in re.sub(r"\D", "", content)
                     text = safe_md(content)
                     if mentions:
-                        text = f"📌 **{text}**"
+                        text = f"**提及此帳號**　**{text}**"
                     if m.get("role") == "scammer":
-                        with st.chat_message("詐騙方", avatar="🦹"):
+                        with st.chat_message("詐騙方", avatar=":material/report:"):
                             st.markdown(text)
                     else:
-                        with st.chat_message("阿嬤", avatar="👵"):
+                        with st.chat_message(persona["name"], avatar=":material/person:"):
                             st.markdown(text)
 
-        # 民眾回報：可信度較低，和臥底阿嬤的對話證據分開列
+        # 民眾回報：可信度較低，和臥底對話證據分開列
         rep_ids = acc.get("report_ids") or []
         if rep_ids:
-            st.markdown(f"**🙋 民眾回報（{len(rep_ids)} 筆）**　來源：阿嬤識詐 bot，個資已去識別化，權重較低")
+            theme.section(f"民眾回報（{len(rep_ids)} 筆）")
+            st.caption("來源：識詐 LINE bot，個資已去識別化，權重較低。")
             for rid in rep_ids:
                 r = db["reports"].get(rid)
                 if r is None:
@@ -271,7 +285,7 @@ with tab_acc:
                     continue
                 rj = r.get("judge") or {}
                 with st.expander(
-                    f"🙋 民眾回報｜{short_time(r.get('created_at'))}｜{rj.get('scam_type') or '類型未知'}"
+                    f"民眾回報｜{short_time(r.get('created_at'))}｜{rj.get('scam_type') or '類型未知'}"
                     f"｜風險 {rj.get('risk', '—')}｜{rid}"
                 ):
                     st.markdown(safe_md(r.get("redacted_text") or "（沒有文字）"))
@@ -339,33 +353,33 @@ with tab_phone:
         )
 
 # ---------------------------------------------------------------------------
-# 民眾回報（阿嬤識詐 bot）
+# 民眾回報（識詐 LINE bot）
 # ---------------------------------------------------------------------------
 def intel_summary(intel: dict) -> str:
     parts = []
     if intel.get("account"):
-        parts.append(f"💳 {intel.get('bank_code') or '?'}-{intel['account']}")
+        parts.append(f"帳號 {intel.get('bank_code') or '?'}-{intel['account']}")
     if intel.get("line_id"):
-        parts.append(f"💬 {intel['line_id']}")
+        parts.append(f"LINE {intel['line_id']}")
     if intel.get("url"):
-        parts.append(f"🔗 {defang_url(intel['url'])}")
+        parts.append(f"網址 {defang_url(intel['url'])}")
     return "、".join(parts)
 
 
 with tab_report:
     reports = sorted(db["reports"].values(), key=lambda r: r.get("created_at", ""), reverse=True)
     if not reports:
-        st.caption("還沒有民眾回報。民眾把可疑訊息傳給 LINE 阿嬤識詐 bot 後，會出現在這裡。")
+        st.caption("還沒有民眾回報。民眾把可疑訊息傳給識詐 LINE bot 後，會出現在這裡。")
     else:
         st.caption(
             f"共 {len(reports)} 筆、{len({r.get('user_hash') for r in reports})} 位民眾。"
-            "民眾回報可能被惡意灌單，風險分數權重較低；專員可把其中的詐騙 LINE ID「轉成誘餌目標」，讓臥底阿嬤去印證。"
+            "民眾回報可能被惡意灌單，風險分數權重較低；專員可把其中的詐騙 LINE ID「轉成誘餌目標」，讓臥底角色去印證。"
         )
         for r in reports:
             rj = r.get("judge") or {}
             intel = r.get("intel") or {}
             phones_txt = "、".join(format_phone(p) for p in r.get("phones") or [])
-            summary = "、".join(x for x in (intel_summary(intel), f"📞 {phones_txt}" if phones_txt else "") if x)
+            summary = "、".join(x for x in (intel_summary(intel), f"電話 {phones_txt}" if phones_txt else "") if x)
             with st.container(border=True):
                 left, right = st.columns([4, 1])
                 with left:
@@ -379,11 +393,11 @@ with tab_report:
                         st.markdown(safe_md(r.get("redacted_text") or "（沒有文字）"))
                 with right:
                     if r.get("promoted"):
-                        st.markdown(f"🎯 已轉成誘餌目標  \n{short_time(r.get('promoted_at'))}")
-                    elif st.button("🎯 轉成誘餌目標", key=f"promote_{r['id']}", width="stretch"):
+                        st.markdown(f"已轉成誘餌目標  \n{short_time(r.get('promoted_at'))}")
+                    elif st.button("轉成誘餌目標", key=f"promote_{r['id']}", width="stretch"):
                         store.mark_report_promoted(r["id"])
                         target = intel.get("line_id") or "這筆回報"
-                        st.session_state["backend_flash"] = f"已把 {target} 轉成誘餌目標，交給臥底阿嬤專員。"
+                        st.session_state["backend_flash"] = f"已把 {target} 轉成誘餌目標，交給臥底專員。"
                         st.rerun()
 
 # ---------------------------------------------------------------------------
@@ -395,7 +409,7 @@ with tab_pattern:
         f"候選新手法 {len(cands)} 筆：看起來是詐騙、但固定詐騙類型（「其他詐騙」或未知類型）涵蓋不到的對話與民眾回報。"
         "相似的候選累積 3 筆以上會產生一張「新型手法卡」，由分析師確認或駁回。"
     )
-    if st.button("🔍 分析新型手法", type="primary", disabled=len(cands) < 3):
+    if st.button("分析新型手法", type="primary", disabled=len(cands) < 3):
         with st.spinner("分析中…（呼叫 Bedrock 聚類）"):
             new_cards = patterns.analyze_and_save()
         st.session_state["backend_flash"] = (
@@ -413,7 +427,7 @@ with tab_pattern:
         status = card.get("status")
         with st.container(border=True):
             st.markdown(
-                f"#### {PATTERN_ICON.get(status, '')} {safe_md(card.get('name') or '未命名')}　"
+                f"#### {safe_md(card.get('name') or '未命名')}　"
                 f"<small>{status}｜{len(card.get('member_ids') or [])} 筆案例｜"
                 f"{short_time(card.get('first_seen'))} ～ {short_time(card.get('last_seen'))}</small>",
                 unsafe_allow_html=True,
@@ -422,12 +436,12 @@ with tab_pattern:
             n_conv = len(card.get("conversation_ids") or [])
             n_rep = len(card.get("report_ids") or [])
             rows = [
-                ("🔑 關鍵字", "、".join(code_span(k) for k in card.get("keywords") or []) or "—"),
-                ("📂 案例", f"{len(card.get('member_ids') or [])} 筆（臥底對話 {n_conv}、民眾回報 {n_rep}）"),
-                ("💳 關聯帳戶", "、".join(code_span(a) for a in card.get("accounts") or []) or "—"),
-                ("💬 LINE ID", "、".join(code_span(x) for x in card.get("line_ids") or []) or "—"),
-                ("📞 電話", "、".join(code_span(format_phone(x)) for x in card.get("phones") or []) or "—"),
-                ("⚡ 給雷神的規則建議", safe_md(card.get("suggested_rule") or "—")),
+                ("關鍵字", "、".join(code_span(k) for k in card.get("keywords") or []) or "—"),
+                ("案例", f"{len(card.get('member_ids') or [])} 筆（臥底對話 {n_conv}、民眾回報 {n_rep}）"),
+                ("關聯帳戶", "、".join(code_span(a) for a in card.get("accounts") or []) or "—"),
+                ("LINE ID", "、".join(code_span(x) for x in card.get("line_ids") or []) or "—"),
+                ("電話", "、".join(code_span(format_phone(x)) for x in card.get("phones") or []) or "—"),
+                ("給雷神的規則建議", safe_md(card.get("suggested_rule") or "—")),
             ]
             st.markdown("| 欄位 | 內容 |\n|---|---|\n" + "\n".join(f"| {k} | {v} |" for k, v in rows))
             if card.get("excerpts"):
@@ -437,9 +451,9 @@ with tab_pattern:
             if status == store.PATTERN_CANDIDATE:
                 b1, b2, _ = st.columns([1, 1, 3])
                 new_status = None
-                if b1.button("✅ 確認為新手法", key=f"pat_ok_{card['id']}", width="stretch"):
+                if b1.button("確認為新手法", key=f"pat_ok_{card['id']}", width="stretch"):
                     new_status = store.PATTERN_CONFIRMED
-                if b2.button("❌ 駁回", key=f"pat_no_{card['id']}", width="stretch"):
+                if b2.button("駁回", key=f"pat_no_{card['id']}", width="stretch"):
                     new_status = store.PATTERN_REJECTED
                 if new_status:
                     store.set_pattern_status(card["id"], new_status)
@@ -461,7 +475,7 @@ with tab_ray:
     st.caption("啟動 API：")
     st.code(API_RUN_CMD, language="bash")
 
-    st.markdown("**🛡️ 雷神回傳的設控結果**")
+    theme.section("雷神回傳的設控結果")
     ray_accs = [a for a in accounts if a.get("raytheon_status")]
     if not ray_accs:
         st.caption("雷神還沒有回傳任何設控結果。")
@@ -477,7 +491,7 @@ with tab_ray:
             width="stretch",
         )
 
-    st.markdown("**💸 最近的轉帳查詢（模擬雷神）**")
+    theme.section("最近的轉帳查詢（模擬雷神）")
     checks = list(reversed(db["transfer_checks"]))
     if not checks:
         st.caption("還沒有轉帳查詢紀錄。")
@@ -497,13 +511,13 @@ with tab_ray:
 # 資料管理（demo 用）
 # ---------------------------------------------------------------------------
 st.divider()
-with st.expander("🛠️ 資料管理（demo 前準備）"):
+with st.expander("資料管理（demo 前準備）"):
     st.caption(f"目前的情資檔：{store.data_path()}")
 
     # 有設 ADMIN_PASSWORD 才需要解鎖；沒設時維持原樣（.streamlit/config.toml 預設只綁本機）
     locked = bool(admin_password()) and not st.session_state.get("admin_unlocked")
     if locked:
-        st.info("🔒 載入 demo、清空、下載情資檔需要管理密碼。")
+        st.info("載入 demo、清空、下載情資檔需要管理密碼。")
         with st.form("admin_unlock", clear_on_submit=True):
             entered = st.text_input("管理密碼", type="password", key="admin_password_input")
             unlock = st.form_submit_button("解鎖")
@@ -517,7 +531,7 @@ with st.expander("🛠️ 資料管理（demo 前準備）"):
         # 上鎖時這一段完全不執行：按鈕不會出現，下載用的 JSON 也不會送到瀏覽器
         c1, c2, c3 = st.columns(3)
         with c1:
-            st.markdown("**📥 載入 demo 資料**")
+            st.markdown("**載入 demo 資料**")
             if store.DEMO_PATH.exists():
                 ok_demo = st.checkbox("用 demo 資料覆蓋目前情資", key="confirm_demo")
                 if st.button("載入 demo 資料", disabled=not ok_demo):
@@ -532,20 +546,20 @@ with st.expander("🛠️ 資料管理（demo 前準備）"):
                 st.caption("還沒有 demo 資料，先執行：")
                 st.code("MOCK_LLM=0 python -m simulator.run_eval --save --fresh --intel-path data/demo_intel.json", language="bash")
         with c2:
-            st.markdown("**🗑️ 清空所有情資**")
+            st.markdown("**清空所有情資**")
             ok_reset = st.checkbox("我確定要清空（無法復原）", key="confirm_reset")
             if st.button("清空", disabled=not ok_reset):
                 store.reset()
                 st.session_state["backend_flash"] = "情資已清空。"
                 st.rerun()
         with c3:
-            st.markdown("**💾 下載情資檔**")
+            st.markdown("**下載情資檔**")
             st.download_button(
                 "下載 intel.json",
                 data=json.dumps(db, ensure_ascii=False, indent=2),
                 file_name="intel.json",
                 mime="application/json",
             )
-        if admin_password() and st.button("🔒 重新上鎖"):
+        if admin_password() and st.button("重新上鎖"):
             st.session_state.pop("admin_unlocked", None)
             st.rerun()
