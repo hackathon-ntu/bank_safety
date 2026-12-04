@@ -5,13 +5,13 @@
 
 from __future__ import annotations
 
-import re
 from datetime import datetime
 
 import streamlit as st
 
 from core import bedrock, store
 from core.grandma import bank_name, defang_url, grandma_reply, intel_completeness, merge_intel
+from core.grandma import safe_markdown as safe_md
 
 st.set_page_config(page_title="阿嬤對話", page_icon="👵", layout="wide")
 
@@ -23,14 +23,6 @@ else:
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
-
-
-def safe_md(text: str) -> str:
-    """顯示不可信的文字：網址去武裝（避免誤點）、跳脫 Markdown / LaTeX 特殊字元、保留換行。"""
-    text = re.sub(r"(?i)http", "hxxp", text)
-    text = re.sub(r"(?i)www\.", "www[.]", text)
-    text = re.sub(r"([\\`*_\[\]<>#|~$])", r"\\\1", text)
-    return text.replace("\n", "  \n")
 
 
 def code_span(value: str) -> str:

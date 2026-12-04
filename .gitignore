@@ -18,7 +18,9 @@ __pycache__/
 
 # ===== 執行時產生的情資檔（每個人本機不同，避免 merge 衝突）=====
 data/intel.json
-data/intel.json.tmp*
+data/*.tmp*
+# 評測結果（每跑一次產生一個檔；要放簡報的數字直接複製畫面上的表格）
+data/eval/
 
 # ===== 編輯器 / 系統 =====
 .vscode/

@@ -106,7 +106,9 @@ def normalize_account(v: Any) -> str | None:
 
 
 _LINE_ID_RE = re.compile(r"@?[A-Za-z0-9._-]{3,30}")
-_URL_RE = re.compile(r"(?:https?://)?[\w.-]+\.[A-Za-z]{2,}(?::\d+)?(?:/\S*)?", re.IGNORECASE)
+_URL_RE = re.compile(
+    r"(?:https?://)?[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?::\d+)?(?:/[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]*)?", re.IGNORECASE
+)
 
 
 def _strip_scheme(url: str) -> str:
@@ -162,8 +164,8 @@ def validate_intel(raw: Any, scammer_text: str | None = None) -> dict[str, Any]:
     if isinstance(tactics, str):
         tactics = [tactics]
     if isinstance(tactics, list):
-        cleaned = [_nfkc(t)[:30] for t in tactics if _nfkc(t)]
-        intel["tactics"] = list(dict.fromkeys(cleaned))[:8]
+        mapped = [normalize_tactic(t) for t in tactics]
+        intel["tactics"] = list(dict.fromkeys(t for t in mapped if t))
     return intel
 
 
@@ -180,27 +182,63 @@ _LINE_RE = re.compile(
     r"(?<![A-Za-z/.])(?:line|賴)(?!\.)\s*(?:id)?\s*(?:是|為)?\s*[:：]?\s*(@?[A-Za-z0-9][A-Za-z0-9._-]{2,29})",
     re.IGNORECASE,
 )
+# 網址只能有 ASCII 字元（RFC 3986）。訊息先經過 NFKC，全形逗號會變成半形，
+# 所以不能用「排除全形標點」的寫法，否則「網址 https://a.com/x，快點」會把後面的中文一起抓進來。
+_URL_CHARS = r"[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]"
 _URL_FIND_RE = re.compile(
-    r"https?://[^\s<>\"'，。！？、）)\]】]+"
-    r"|(?<![\w@.-])(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*"
-    r"\.(?:com|net|org|tw|cc|xyz|top|vip|info|io|app|shop|club|me|example)(?:/[^\s，。！？、）)]*)?",
+    rf"https?://{_URL_CHARS}+"
+    r"|(?<![A-Za-z0-9_@.-])(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*"
+    rf"\.(?:com|net|org|tw|cc|xyz|top|vip|info|io|app|shop|club|me|example)(?:/{_URL_CHARS}*)?",
     re.IGNORECASE,
 )
 _NAME_RE = re.compile(r"戶名\s*(?:是|為|叫|寫)?\s*[:：]?\s*([一-鿿A-Za-z（）()]{2,20})")
 _NAME_STOPWORDS = ("帳號", "帳戶", "銀行", "代碼", "匯", "轉", "請", "喔", "啦", "哦", "呢", "唷", "耶", "嗎", "啊", "呀")
 
+# 話術手法固定分類：規則和 LLM 都只能用這些標籤，後台才能統計，也不會出現一堆同義重複
 TACTIC_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("製造急迫感", ("馬上", "立刻", "立即", "今天內", "限時", "最後機會", "來不及", "趕快")),
-    ("冒充公務機關", ("檢察官", "地檢署", "警察", "警官", "法院", "金管會")),
+    ("冒充公務機關", ("檢察官", "地檢署", "警察", "警官", "法院", "金管會", "刑事局")),
     ("冒充客服或銀行", ("客服", "銀行人員", "專員")),
     ("保證獲利", ("保證", "穩賺", "報酬率", "翻倍")),
     ("要求保密", ("不要告訴", "保密", "偵查不公開", "不能跟家人")),
+    ("威脅恐嚇", ("拘提", "通緝", "逮捕", "凍結", "法律責任")),
+    ("要求先付費", ("驗證金", "保證金", "手續費", "儲值", "入金", "解凍金")),
     ("誘導加 LINE 私聊", ("line", "加賴")),
     ("要求匯款轉帳", ("匯款", "轉帳", "匯到", "存入")),
     ("要求操作ATM或網銀", ("atm", "網銀", "網路銀行")),
     ("附上可疑連結", ("http", "www.", "連結", "點擊")),
     ("索取驗證碼或密碼", ("驗證碼", "密碼", "otp")),
 ]
+TACTIC_LABELS = tuple(label for label, _ in TACTIC_RULES)
+# LLM 常見的同義寫法 → 固定分類
+_TACTIC_SYNONYMS: list[tuple[str, tuple[str, ...]]] = [
+    ("製造急迫感", ("急迫", "催促", "限時", "時間壓力")),
+    ("冒充公務機關", ("公務", "檢警", "檢察", "警察", "法院", "政府")),
+    ("冒充客服或銀行", ("客服", "銀行", "平台", "專員")),
+    ("保證獲利", ("獲利", "穩賺", "高報酬", "報酬")),
+    ("要求保密", ("保密", "不公開")),
+    ("威脅恐嚇", ("威脅", "恐嚇", "拘提", "凍結")),
+    ("要求先付費", ("驗證金", "保證金", "手續費", "先付", "儲值", "入金", "退還")),
+    ("誘導加 LINE 私聊", ("line", "私聊", "加好友")),
+    ("要求匯款轉帳", ("匯款", "轉帳")),
+    ("要求操作ATM或網銀", ("atm", "網銀", "網路銀行")),
+    ("附上可疑連結", ("連結", "網址", "網站")),
+    ("索取驗證碼或密碼", ("驗證碼", "密碼", "otp")),
+]
+
+
+def normalize_tactic(raw: Any) -> str | None:
+    """把 LLM 寫的話術描述對應到固定分類；對不上就丟掉（回傳 None）。"""
+    t = _nfkc(raw)
+    if not t:
+        return None
+    if t in TACTIC_LABELS:
+        return t
+    lowered = t.lower()
+    for label, kws in _TACTIC_SYNONYMS:
+        if any(k in lowered for k in kws):
+            return label
+    return None
 
 
 def _clean_name(raw: str) -> str | None:
@@ -212,7 +250,7 @@ def _clean_name(raw: str) -> str | None:
     return raw if len(raw) >= 2 else None
 
 
-def _split_code_account(raw: str) -> tuple[str | None, str]:
+def split_code_account(raw: str) -> tuple[str | None, str]:
     """「822-1234567890」「822 1234 5678 9012」→ ("822", "1234567890…")。
 
     第一段剛好 3 碼且是已知銀行代碼、後面還有其他段時，視為「代碼＋帳號」；
@@ -232,7 +270,7 @@ def find_bad_account(message: str) -> str | None:
     msg = _nfkc(message)
     mentions_account = "帳號" in msg or "帳戶" in msg
     for m in _DIGIT_RUN_RE.finditer(msg):
-        code, digits = _split_code_account(m.group(1))
+        code, digits = split_code_account(m.group(1))
         if not (code or mentions_account) or re.fullmatch(r"09\d{8}", digits):
             continue
         if 6 <= len(digits) < 10 or len(digits) > 16:
@@ -250,7 +288,7 @@ def extract_intel_by_rules(scammer_messages: list[str]) -> dict[str, Any]:
 
         # 1)＋2) 帳號（可帶銀行代碼前綴；排除 09 開頭 10 碼的手機號碼）
         for m in _ACCOUNT_RE.finditer(msg):
-            code, digits = _split_code_account(m.group(1))
+            code, digits = split_code_account(m.group(1))
             acct = normalize_account(digits)
             if acct and not re.fullmatch(r"09\d{8}", acct):
                 intel["account"] = acct
@@ -325,6 +363,15 @@ def defang_url(url: str | None) -> str:
     return re.sub(r"^http", "hxxp", url, flags=re.IGNORECASE).replace(".", "[.]")
 
 
+def safe_markdown(text: str) -> str:
+    """把不可信的文字（詐騙方訊息、模型輸出）安全地交給 st.markdown 顯示：
+    網址去武裝（避免誤點）、跳脫 Markdown / LaTeX 特殊字元、保留換行。"""
+    text = re.sub(r"(?i)http", "hxxp", str(text))
+    text = re.sub(r"(?i)www\.", "www[.]", text)
+    text = re.sub(r"([\\`*_\[\]<>#|~$])", r"\\\1", text)
+    return text.replace("\n", "  \n")
+
+
 # ---------------------------------------------------------------------------
 # 阿嬤人設
 # ---------------------------------------------------------------------------
@@ -350,6 +397,8 @@ SYSTEM_PROMPT = f"""你是「王阿嬤」，台灣 70 多歲的阿嬤，住在�
   眼睛不好請對方一個字一個字再講、問戶名要寫誰（孫子說寫錯會被退回）、說孫子教過用 LINE 想加對方、
   說孫子要先看網站才相信。這些只是方向，要用自己的話講，不要照抄，也不要重複自己前面說過的句子。
 - 一次只問一件事，不要像在審問，也不要讓對方發現你在蒐證。
+- 對話紀錄後面會附「蒐證進度」。優先問還沒取得的項目：先把收款資訊（銀行、帳號、戶名）弄清楚，
+  接著要對方的 LINE ID 和網址；全部都拿到了，才專心用各種小狀況拖延。
 
 【絕對不能做的事】
 - 不提供任何真實個資。對方要身分證、帳號、密碼、驗證碼、地址時，只能拖延，
@@ -366,7 +415,7 @@ intel 是「整段對話到目前為止」詐騙方實際說出的資訊，沒�
 - line_id：對方的 LINE ID
 - url：對方給的網址
 - scam_type：從 {_SCAM_TYPE_CHOICES} 選一個
-- tactics：對方用的話術手法，例如「製造急迫感」「冒充公務機關」「保證獲利」「要求保密」，每項 10 字以內
+- tactics：對方用的話術手法，只能從這些選（可多選）：{"、".join(TACTIC_LABELS)}
 
 【輸出格式】
 每一回合只輸出一個 JSON 物件，不要有任何其他文字，也不要加 ```：
@@ -489,7 +538,22 @@ def _clean_history(history: list[dict[str, Any]] | None) -> list[dict[str, str]]
     return cleaned[-MAX_HISTORY_MESSAGES:]
 
 
-def _build_transcript(history: list[dict[str, str]]) -> str:
+FIELD_LABELS = {"bank_code": "銀行代碼", "account": "帳號", "account_name": "戶名", "line_id": "LINE ID", "url": "網址"}
+
+
+def _progress_note(rule_intel: dict[str, Any] | None) -> str:
+    """蒐證進度（依詐騙方訊息用規則整理），讓阿嬤知道下一步該問什麼。"""
+    if rule_intel is None:
+        return ""
+    got = [FIELD_LABELS[f] for f in KEY_FIELDS if rule_intel.get(f)]
+    missing = [FIELD_LABELS[f] for f in KEY_FIELDS if not rule_intel.get(f)]
+    return (
+        "【蒐證進度】（系統依詐騙方訊息整理，可能不完整，以對話內容為準）"
+        f"已取得：{'、'.join(got) or '無'}；還沒取得：{'、'.join(missing) or '無（全部取得，專心拖延）'}\n"
+    )
+
+
+def _build_transcript(history: list[dict[str, str]], rule_intel: dict[str, Any] | None = None) -> str:
     lines = []
     for m in history:
         who = "詐騙方" if m["role"] == "scammer" else "阿嬤"
@@ -498,7 +562,8 @@ def _build_transcript(history: list[dict[str, str]]) -> str:
         lines.append(f"[{who}] {content}")
     return (
         "<transcript>\n" + "\n".join(lines) + "\n</transcript>\n"
-        "請以王阿嬤的身分回覆詐騙方最新的訊息，並更新整段對話累積的情資。只輸出 JSON。"
+        + _progress_note(rule_intel)
+        + "請以王阿嬤的身分回覆詐騙方最新的訊息，並更新整段對話累積的情資。只輸出 JSON。"
     )
 
 
@@ -518,7 +583,7 @@ def grandma_reply(history: list[dict[str, Any]]) -> dict[str, Any]:
                 "source": "mock" if bedrock.is_mock() else "fallback"}
 
     mock_text = json.dumps(_mock_output(history, rule_intel), ensure_ascii=False) if bedrock.is_mock() else None
-    messages = [{"role": "user", "content": _build_transcript(history)}]
+    messages = [{"role": "user", "content": _build_transcript(history, rule_intel)}]
     try:
         obj = bedrock.converse_json(SYSTEM_PROMPT, messages, mock_text=mock_text)
         reply = _clean_reply(obj.get("reply"))

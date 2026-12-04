@@ -1,7 +1,7 @@
 """畫面流程自動測試（Streamlit AppTest，MOCK 模式，不用開瀏覽器）。
 
 執行（在專案根目錄）：python tests/test_ui.py
-流程：首頁範例 → AI 判斷 → 交給阿嬤 → 詐騙方輸入帳號 → 右側情資 → 結束對話。
+流程：首頁範例 → AI 判斷 → 交給阿嬤 → 詐騙方輸入帳號 → 右側情資 → 結束對話 → 銀行後台審核 → 載入 demo → 清空。
 最後一行 FAILED: 0 代表全部通過。測試資料寫在暫存資料夾，不會動到 data/intel.json。
 """
 import os, sys, json, tempfile
@@ -99,10 +99,61 @@ check(not empty.exception and any("目前沒有對話" in i.value for i in empty
 btn(empty, "直接開新對話").click().run()
 check(not empty.exception and empty.session_state["conv"]["messages"] == [], "direct new conversation")
 
-# ---- 後台 placeholder ----
-bk = AppTest.from_file(os.path.join(root, "pages/2_銀行情資後台.py"), default_timeout=30)
+# ---- 銀行情資後台：剛剛那場手動對話 ----
+BACKEND = os.path.join(root, "pages/2_銀行情資後台.py")
+bk = AppTest.from_file(BACKEND, default_timeout=30)
 bk.run()
-check(not bk.exception, "backend placeholder loads")
+check(not bk.exception, f"backend loads {bk.exception}")
+metrics = {m.label: m.value for m in bk.metric}
+print("  metrics:", metrics)
+check(metrics.get("可疑帳戶") == "1" and metrics.get("對話場數") == "2", "KPI counts manual conversation")
+check(any("警示帳戶" in c.value for c in bk.caption), "disclaimer: not 警示帳戶")
+check(bk.selectbox(key="selected_account").value == "99990000123456", "account selectable")
+page_md = " ".join(md.value for md in bk.markdown)
+check("https://pay.fake.example" not in page_md and "hxxps://pay[.]fake[.]example/a" in page_md, "backend defangs URL")
+check("📌" in page_md, "evidence highlights message with the account")
+
+# 審核：列入第二類監控 → 改回待審核
+btn(bk, "🚨 列入第二類監控").click().run()
+check(not bk.exception and store.list_accounts()[0]["status"] == store.STATUS_MONITORED, "set monitored")
+check(any("已列入第二類監控" in s.value for s in bk.success), "flash message after status change")
+check({m.label: m.value for m in bk.metric}.get("已列入第二類監控") == "1", "KPI monitored = 1")
+labels = [b.label for b in bk.button]
+check("🚨 列入第二類監控" not in labels and "↩️ 改回待審核" in labels, f"buttons follow status {labels}")
+btn(bk, "↩️ 改回待審核").click().run()
+check(store.list_accounts()[0]["status"] == store.STATUS_PENDING, "back to pending")
+
+# 狀態篩選：已排除 → 沒有帳戶
+bk.radio(key="status_filter").set_value(store.STATUS_DISMISSED).run()
+check(not bk.exception and any("沒有符合條件" in c.value for c in bk.caption), "status filter")
+bk.radio(key="status_filter").set_value("全部").run()
+
+# ---- 載入 demo 資料 ----
+demo_exists = store.DEMO_PATH.exists()
+check(demo_exists, "data/demo_intel.json exists")
+if demo_exists:
+    check(btn(bk, "載入 demo 資料").disabled, "demo load needs confirmation")
+    bk.checkbox(key="confirm_demo").check().run()
+    btn(bk, "載入 demo 資料").click().run()
+    check(not bk.exception, f"demo load ok {bk.exception}")
+    accs = store.list_accounts()
+    print("  demo accounts:", [(a["account"], a["count"]) for a in accs])
+    check(len(accs) >= 3 and accs[0]["count"] >= 2, "demo data has cross-conversation accounts")
+    check(all(c.get("origin") == store.ORIGIN_SIMULATOR for c in store.list_conversations()), "demo convs marked simulator")
+    check(not bk.checkbox(key="confirm_demo").value, "confirm checkbox cleared after action")
+    check(bk.selectbox(key="selected_account").value == accs[0]["account"], "top account selected by default")
+    check(len(bk.expander) >= accs[0]["count"], f"one evidence expander per conversation ({len(bk.expander)})")
+    # 只出現 1 次的帳戶，透過共用的 LINE ID 串到熱門帳戶
+    lonely = accs[-1]["account"]
+    bk.selectbox(key="selected_account").set_value(lonely).run()
+    page_md = " ".join(md.value for md in bk.markdown)
+    check("也關聯到帳戶" in page_md and accs[0]["account"] in page_md, "related intel links accounts via shared LINE ID")
+
+# ---- 清空 ----
+bk.checkbox(key="confirm_reset").check().run()
+btn(bk, "清空").click().run()
+check(not bk.exception and store.list_accounts() == [] and store.list_conversations() == [], "reset clears intel")
+check(any("還沒有情資" in i.value for i in bk.info), "backend empty state")
 
 print("\nFAILED:", failed)
 sys.exit(1 if failed else 0)

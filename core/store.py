@@ -146,7 +146,15 @@ def _register_intel(db: dict[str, Any], conv_id: str, intel: dict[str, Any], now
 # ---------------------------------------------------------------------------
 # 對話
 # ---------------------------------------------------------------------------
-def new_conversation(first_message: str | None = None, judge: dict[str, Any] | None = None) -> dict[str, Any]:
+ORIGIN_MANUAL = "manual"        # 真人扮詐騙方（阿嬤對話頁）
+ORIGIN_SIMULATOR = "simulator"  # simulator/run_eval.py 自動對打
+
+
+def new_conversation(
+    first_message: str | None = None,
+    judge: dict[str, Any] | None = None,
+    origin: str = ORIGIN_MANUAL,
+) -> dict[str, Any]:
     """建立一場新對話並存檔。first_message 是使用者轉貼的詐騙訊息（算詐騙方第一句）。"""
     now = _now()
     conv = {
@@ -154,6 +162,7 @@ def new_conversation(first_message: str | None = None, judge: dict[str, Any] | N
         "created_at": now,
         "updated_at": now,
         "status": CONV_ACTIVE,
+        "origin": origin,
         "judge": judge,
         "messages": [],
         "intel": empty_intel(),
@@ -226,3 +235,18 @@ def reset() -> None:
     """清空所有情資（demo 前重置用）。"""
     with _lock:
         _save(_empty_db())
+
+
+DEMO_PATH = PROJECT_ROOT / "data" / "demo_intel.json"
+
+
+def import_from(path: str | Path = DEMO_PATH) -> None:
+    """用另一個情資檔（例如 data/demo_intel.json）覆蓋目前的資料。格式不對會丟 ValueError，原資料不動。"""
+    with _lock:
+        try:
+            db = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise ValueError(f"無法讀取情資檔 {path}：{e}") from e
+        if not isinstance(db, dict) or not all(isinstance(db.get(k), dict) for k in _empty_db() if k != "version"):
+            raise ValueError(f"{path} 不是有效的情資檔")
+        _save(db)

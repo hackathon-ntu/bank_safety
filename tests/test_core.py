@@ -46,7 +46,18 @@ v = grandma.validate_intel({"bank_code": "822", "account": "99990000123456", "ac
                             "line_id": "demo_wang88", "url": "https://fake.example/x",
                             "scam_type": "假投資詐騙", "tactics": ["急迫", "急迫"]}, txt)
 check(v["account"] == "99990000123456" and v["account_name"] == "王小明" and v["line_id"] == "demo_wang88"
-      and v["url"] == "https://fake.example/x" and v["scam_type"] == "假投資" and v["tactics"] == ["急迫"], f"validate ok {v}")
+      and v["url"] == "https://fake.example/x" and v["scam_type"] == "假投資" and v["tactics"] == ["製造急迫感"], f"validate ok {v}")
+# 話術手法只留固定分類（同義寫法合併、對不上的丟掉）
+v = grandma.validate_intel({"tactics": ["謊稱驗證金會全額退還", "要求先付驗證金", "冒充網拍平台客服", "催促今天內匯款",
+                                        "製造急迫感", "亂七八糟"]}, txt)
+check(v["tactics"] == ["要求先付費", "冒充客服或銀行", "製造急迫感"], f"tactics mapped to fixed labels {v['tactics']}")
+check(all(t in grandma.TACTIC_LABELS for t in grandma.extract_intel_by_rules(["今天內一定要匯款，不然拘提"])["tactics"]),
+      "rule tactics use fixed labels")
+# 蒐證進度附在對話紀錄後面（在 transcript 外面，詐騙方改不到）
+t = grandma._build_transcript([{"role": "scammer", "content": "匯到 822-99990000123456"}],
+                              grandma.extract_intel_by_rules(["匯到 822-99990000123456"]))
+check("</transcript>\n【蒐證進度】" in t and "已取得：銀行代碼、帳號" in t and "還沒取得：戶名、LINE ID、網址" in t,
+      "progress note after transcript")
 v = grandma.validate_intel({"account": "11112222333344", "account_name": "阿嬤", "line_id": "grandma_fake",
                             "url": "https://grandma.example"}, txt)
 check(v["account"] is None and v["account_name"] is None and v["line_id"] is None and v["url"] is None,

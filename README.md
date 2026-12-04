@@ -60,16 +60,54 @@ streamlit run app.py
 3. 在下方以詐騙方身分輸入：`阿嬤請匯到 822-99990000123456，戶名王小明，今天內一定要匯`
 4. 右側出現銀行代碼（中國信託）、帳號、戶名、話術手法，完整度上升
 5. 按「📤 結束對話，送交銀行情資後台」
+6. 左側選單進「銀行情資後台」：看到剛剛的帳戶、對話證據（提到帳號的訊息標 📌），按「🚨 列入第二類監控」
+7. 想看資料多一點的樣子：後台最下面「🛠️ 資料管理」→ 勾選確認 →「載入 demo 資料」（8 場模擬對打、4 個人頭帳戶）
+
+---
+
+## 銀行情資後台
+
+- **KPI**：可疑帳戶數、跨對話重複出現的帳戶數、已列入第二類監控、對話場數、平均拖延回合
+- **💳 可疑帳戶**：依「被幾場對話回報」排序；可依審核狀態篩選。選一個帳戶看明細：
+  - 關聯情資：這個帳戶的 LINE ID／網址還連到哪些帳戶（同一個集團、不同人頭帳戶）
+  - 審核動作：🚨 列入第二類監控／✅ 排除（誤報）／↩️ 改回待審核
+  - 對話證據：每一場回報過這個帳戶的完整對話（🤖 模擬對打或 🧑 真人輸入）
+- **💬 LINE ID／🔗 網址**：各自的被回報次數與關聯帳戶；網址一律去活化顯示（`hxxps://…[.]example`）
+- **🛠️ 資料管理**：載入 demo 資料、清空情資（都要先勾確認）、下載 `intel.json`
+
+> 「列入第二類監控」是銀行內部加強監控與審查，不是凍結帳戶，也不是警示帳戶。
+
+## 模擬詐騙集團與自動評測（`simulator/`）
+
+讓 AI 阿嬤跟模擬詐騙集團自動對打，量化「拖了幾回合、套出多少情資、有沒有洩漏個資」，也用來產生 demo 資料。
+
+```bash
+python -m simulator.run_eval                      # 8 張劇本卡各一場，結果存到 data/eval/（不會動到後台）
+python -m simulator.run_eval --types 假投資 --n 2 --max-turns 6
+python -m simulator.run_eval --save --fresh --intel-path data/demo_intel.json   # 重新產生 demo 資料
+```
+
+- **詐騙方是劇本卡＋規則，不呼叫 LLM**。實測 Claude 會拒絕扮演詐騙方（不寫誘導長輩匯款的話術），
+  所以詐騙方用關鍵字判斷阿嬤在問什麼（銀行、帳號、戶名、LINE、網址、拖延），再從劇本卡挑台詞回答。
+  被評測的是阿嬤（LLM），詐騙方穩定、可重現反而比較好比較。
+- 劇本卡：假投資、假網拍、假檢警、解除分期付款各 2 張（`simulator/scammer.py` 的 `SCENARIOS`），
+  收款資料全是虛構（帳號 9999 開頭、網域 `.example`、LINE `@demo_…`）。同一個人頭帳戶會出現在多張卡，示範跨對話串聯。
+- 詐騙方有「耐心值」：講到第 N 句還沒拿到錢就放棄 → 指標「被拖到放棄的比例」。
+- 指標：平均拖延回合、各欄位套出率、平均第幾回合套出帳號、阿嬤疑似洩漏個資次數（故意唸錯對方帳號不算）、
+  阿嬤疑似宣稱已匯款次數、阿嬤失敗率、平均回應時間。
+- `MOCK_LLM=1` 幾秒跑完（只驗證流程，數字沒有意義）；`MOCK_LLM=0` 才是真的評測阿嬤，
+  每回合 1 個 Bedrock 請求，8 場約 6 分鐘。**簡報要用的數字請用 `MOCK_LLM=0` 跑**，目前的結果整理在 [docs/eval_results.md](docs/eval_results.md)。
 
 ### 自動測試（在專案根目錄、啟用 venv 後）
 
 | 指令 | 測什麼 | 需要 AWS？ |
 |---|---|---|
 | `python tests/test_core.py` | 判斷、阿嬤、情資規則、存檔計數、JSON 修正、限流與重試（約 10 秒） | 不用 |
-| `python tests/test_ui.py` | 首頁 → 阿嬤對話 → 結束對話的整個畫面流程（不用開瀏覽器） | 不用 |
+| `python tests/test_simulator.py` | 模擬詐騙方、洩漏／宣稱匯款偵測、對打、存進後台的跨對話計數、評測命令列 | 不用 |
+| `python tests/test_ui.py` | 首頁 → 阿嬤對話 → 結束對話 → 銀行後台審核 → 載入 demo → 清空（不用開瀏覽器） | 不用 |
 | `python tests/smoke_bedrock.py` | 真的呼叫 Bedrock 一次，確認憑證與模型 ID 可用 | 要 |
 
-前兩個最後一行顯示 `FAILED: 0` 代表全過；第三個顯示 ✅ 代表 Bedrock 正常。改了 `core/` 之後記得跑一次。
+前三個最後一行顯示 `FAILED: 0` 代表全過；`smoke_bedrock` 顯示 ✅ 代表 Bedrock 正常。改了 `core/` 之後記得跑一次。
 
 ---
 
@@ -79,10 +117,10 @@ streamlit run app.py
 |---|---|---|
 | `app.py` | 首頁：貼上訊息 → 詐騙判斷 → 交給阿嬤 | |
 | `pages/1_阿嬤對話.py` | 左：聊天（詐騙方由人手動輸入）；右：即時情資欄 | |
-| `pages/2_銀行情資後台.py` | 可疑帳戶列表、次數、對話證據、列入第二類監控（🚧 下一階段） | |
+| `pages/2_銀行情資後台.py` | 可疑帳戶排行、關聯情資、對話證據、審核（列入第二類監控／排除誤報）、資料管理 | |
 | `core/` | Bedrock 呼叫、詐騙判斷、AI 阿嬤、情資存取 | |
-| `simulator/` | 模擬詐騙集團、自動對打評測（🚧 下一階段） | |
-| `data/` | 範例訊息（`sample_messages.json`）；執行時產生的 `intel.json` | |
+| `simulator/` | 模擬詐騙集團（劇本卡＋規則）、自動對打評測、產生 demo 資料 | |
+| `data/` | 範例訊息（`sample_messages.json`）、demo 情資（`demo_intel.json`）；執行時產生的 `intel.json` | |
 | `docs/` | 簡報與 demo 腳本 | |
 
 ---
@@ -107,6 +145,7 @@ store.list_accounts()                          # 可疑帳戶，依出現次數�
 store.get_conversation(conv_id)                # 對話證據
 store.set_account_status(account, store.STATUS_MONITORED)  # 列入第二類監控
 store.reset()                                  # demo 前清空
+store.import_from(store.DEMO_PATH)             # 載入 demo 資料（覆蓋目前情資）
 ```
 
 - 兩個 LLM 函式都**不會丟例外**，失敗時回傳安全的預設值；`source` 欄位告訴你結果從哪來。
@@ -123,6 +162,7 @@ store.reset()                                  # demo 前清空
 - AWS 憑證只從環境變數（`.env`）讀取，程式碼裡沒有任何金鑰。**不要 commit `.env`**（已在 `.gitignore`）。
 - **限流**：Bedrock 上限每秒 1 個請求，`core/bedrock.py` 有全域限流（兩次呼叫至少間隔 1.1 秒）。
   限流器是「單一 Python 行程」共用：同時開 Streamlit 和跑 `simulator/run_eval.py` 會變成兩個行程，可能撞到上限。
+  **demo 時不要同時跑評測**；配額通常是整個 AWS 帳號共用，組員用同一組憑證也會互搶。
 - **重試**：遇到 `ThrottlingException` 自動重試，指數退避 2s → 4s → 8s，最多 3 次（boto3 內建重試已關閉，避免次數疊加）。
 - Claude Haiku 5.5 的限制（程式已處理，改 code 時別踩到）：
   - 不能送 `temperature` / `topP`（會 400）
@@ -133,4 +173,6 @@ store.reset()                                  # demo 前清空
 ## 資料
 
 - 情資存在 `data/intel.json`（可用 `INTEL_PATH` 改路徑），執行時自動建立，已加入 `.gitignore` 避免組員之間 merge 衝突。
-- 要清空：`python -c "from core import store; store.reset()"`
+- `data/demo_intel.json`：用真的 Bedrock 跑 8 場對打產生的 demo 資料（有 commit），後台「資料管理」可一鍵載入。
+- `data/eval/`：評測結果（每次一個檔，不 commit）。
+- 要清空：後台「資料管理」→「清空」，或 `python -c "from core import store; store.reset()"`
