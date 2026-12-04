@@ -1,6 +1,7 @@
 """阿嬤對話頁：左邊聊天（詐騙方由組員手動輸入），右邊即時情資欄。
 
 對話狀態放在 st.session_state["conv"]（由首頁「交給阿嬤處理」建立），每回合同步寫入 data/intel.json。
+在這一頁「直接開新對話」開的空對話只放在 session_state，等詐騙方送出第一則訊息才會存檔。
 """
 
 from __future__ import annotations
@@ -62,6 +63,7 @@ if conv is None:
     if st.button("⬅️ 回首頁貼訊息"):
         st.switch_page("app.py")
     if st.button("直接開新對話", type="primary"):
+        # 還沒有訊息的對話不會寫進 intel.json（store 會略過），送出第一則訊息才算一場
         st.session_state["conv"] = store.new_conversation()
         st.rerun()
     st.stop()

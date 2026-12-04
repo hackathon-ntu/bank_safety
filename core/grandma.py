@@ -29,7 +29,7 @@ import unicodedata
 from typing import Any
 
 from core import bedrock
-from core.judge import SCAM_TYPES, rule_based_judge
+from core.judge import SCAM_TYPES, keyword_hit, rule_based_judge
 
 logger = logging.getLogger(__name__)
 
@@ -128,12 +128,12 @@ def validate_intel(raw: Any, scammer_text: str | None = None) -> dict[str, Any]:
     check = scammer_text is not None
     text_nfkc = _nfkc(scammer_text or "")
     text_lower = text_nfkc.lower()
-    text_digits = re.sub(r"[\s\-－—_.]", "", text_nfkc)
 
     intel["bank_code"] = normalize_bank_code(raw.get("bank_code"))
 
     account = normalize_account(raw.get("account"))
-    if account and check and account not in text_digits:
+    # 必須是原文裡「完整的一串數字」，只對到其中一段（LLM 少抄幾碼）不算
+    if account and check and account not in _account_tokens(text_nfkc):
         account = None
     intel["account"] = account
 
@@ -143,7 +143,8 @@ def validate_intel(raw: Any, scammer_text: str | None = None) -> dict[str, Any]:
     intel["account_name"] = name or None
 
     line_id = re.sub(r"^(line\s*(id)?\s*[:：]?\s*)", "", _nfkc(raw.get("line_id")), flags=re.IGNORECASE)
-    if not _LINE_ID_RE.fullmatch(line_id) or (check and line_id.lstrip("@").lower() not in text_lower):
+    if (not _LINE_ID_RE.fullmatch(line_id) or line_id.lstrip("@").lower() in _LINE_NOT_ID
+            or (check and not _line_id_in_text(line_id, text_lower))):
         line_id = None
     intel["line_id"] = line_id or None
 
@@ -176,12 +177,115 @@ def validate_intel(raw: Any, scammer_text: str | None = None) -> dict[str, Any]:
 _ACCOUNT_RE = re.compile(r"(?<!\d)(\d[\d\- ]{8,24}\d)(?!\d)")
 # 比較寬鬆的數字串，用來抓「看起來想給帳號但位數不對」的情況
 _DIGIT_RUN_RE = re.compile(r"(?<!\d)(\d[\d\- ]{3,30}\d)(?!\d)")
-_CODE_HINT_RE = re.compile(r"(?:代碼|代號|銀行碼)\s*(?:是|為)?\s*[:：]?\s*(\d{3})(?!\d)|[（(]\s*(\d{3})\s*[)）]")
-# 前後排除 / 和 .，避免把 https://line.me/... 網址裡的 line 當成關鍵字
+# 帳號要看前後文：數字前面最近的標籤是「電話／訂單／金額…」就不是帳號，是「帳號／匯到…」才是。
+# 沒有任何標籤時照樣當帳號（詐騙方常只回一串數字），但排除電話寫法與後面接「元／萬」的金額。
+_ACCT_POS_LABELS = ("帳號", "帳戶", "戶頭", "帳戶編號", "帳號編號", "匯到", "匯入", "匯去", "匯至", "匯給",
+                    "轉到", "轉入", "轉至", "轉給", "存入", "存到", "account")
+_ACCT_NEG_LABELS = (
+    "電話", "專線", "手機", "回撥", "撥打", "請撥", "來電", "致電", "回電", "打給", "聯絡", "連絡", "傳真", "分機",
+    "tel", "phone",                                                        # 電話
+    "訂單", "案件", "案號", "編號", "單號", "序號", "文號", "字號", "統編", "身分證", "身份證", "卡號",
+    "會員", "發票", "包裹",                                                 # 各種編號
+    "金額", "餘額", "總額", "台幣", "臺幣", "$", "驗證碼", "密碼",          # 金額與其他數字
+)
+# 市話（區碼-局碼-號碼）與 0800 免付費電話；手機 09 開頭 10 碼另外用位數判斷
+_PHONE_SHAPE_RE = re.compile(r"0\d{1,2}[\- ]\d{3,4}[\- ]?\d{4}|0[89]00[\- ]?\d{3}[\- ]?\d{3}")
+_AMOUNT_UNIT_RE = re.compile(r"\s*(?:元|圓|塊錢|萬(?!一)|億)")
+_MOBILE_RE = re.compile(r"09\d{8}")
+
+
+def _looks_like_account(msg: str, start: int, end: int) -> bool:
+    """msg[start:end] 這串數字依前後文看起來是不是收款帳號（msg 要先經過 NFKC）。
+
+    只看同一個子句裡、緊接在數字前面的文字（遇到標點或別的數字就停），
+    「正面標籤」和「反面標籤」哪個離數字近就聽哪個。
+    """
+    before = re.split(r"[,。!?;\n\d]", msg[max(0, start - 14):start].lower())[-1]
+    pos = max((before.rfind(w) + len(w) for w in _ACCT_POS_LABELS if w in before), default=-1)
+    neg = max((before.rfind(w) + len(w) for w in _ACCT_NEG_LABELS if w in before), default=-1)
+    if pos >= 0 or neg >= 0:
+        return pos >= neg  # 一樣近（例如「帳戶編號」）算帳號
+    if msg[max(0, start - 1):start] == "+" or _PHONE_SHAPE_RE.fullmatch(msg[start:end]):
+        return False
+    return not _AMOUNT_UNIT_RE.match(msg[end:end + 4])
+
+
+# validate_intel 用：原文裡每一串完整的數字（中間可有空白、連字號）
+_DIGIT_TOKEN_RE = re.compile(r"\d(?:[ \t\-—_.]{0,2}\d)*")
+
+
+def _account_tokens(text: str) -> set[str]:
+    """詐騙方原文裡可以當成帳號的「完整數字串」（text 要先經過 NFKC）。
+
+    「822-99990000123456」會得到整串和去掉 3 碼銀行代碼後的帳號兩種寫法；
+    電話、訂單編號、金額這些規則抽取不收的數字，LLM 填了也不收。
+    """
+    tokens: set[str] = set()
+    for m in _DIGIT_TOKEN_RE.finditer(text):
+        if not _looks_like_account(text, m.start(), m.end()):
+            continue
+        parts = [p for p in re.split(r"[ \t\-—_.]+", m.group(0)) if p]
+        candidates = ["".join(parts)]
+        if len(parts) > 1 and len(parts[0]) == 3:
+            candidates.append("".join(parts[1:]))
+        tokens.update(c for c in candidates if not _MOBILE_RE.fullmatch(c))
+    return tokens
+
+
+# 銀行代碼：「代碼 822」「代碼(812)」；「驗證代碼」「優惠代碼」「案件代號」這些不是銀行代碼
+_CODE_LABEL_RE = re.compile(
+    r"(?<!驗證)(?<!優惠)(?<!折扣)(?<!邀請)(?<!推薦)(?<!案件)(?<!訂單)(?<!活動)(?<!商品)"
+    r"(?:代碼|代號|銀行碼)\s*(?:是|為)?\s*[:：]?\s*[（(]?\s*(\d{3})(?!\d)"
+)
+# 括號裡的 3 碼數字要有銀行語境才算代碼：前面是銀行名稱，或後面緊接帳號
+_CODE_PAREN_RE = re.compile(r"[（(]\s*(\d{3})\s*[)）]")
+_BANK_WORD_RE = re.compile(r"銀行|郵局|郵政|農會|漁會|信用合作社|信合社")
+
+
+def _find_bank_code_hint(msg: str) -> str | None:
+    m = _CODE_LABEL_RE.search(msg)
+    if m:
+        return m.group(1)
+    for m in _CODE_PAREN_RE.finditer(msg):
+        before = msg[max(0, m.start() - 8):m.start()]
+        if (_BANK_WORD_RE.search(before) or _bank_code_from_name(before)
+                or re.match(r"\s*(?:帳號|帳戶)?\s*[:：]?\s*\d{6}", msg[m.end():])):
+            return m.group(1)
+    return None
+
+
+# LINE ID。前後排除 / 和 .，避免把 https://line.me/... 網址裡的 line 當成關鍵字；
+# 「信賴」「依賴」的賴不是 LINE。group(1) 是 LINE 和 ID 中間的連接詞，用來判斷有沒有明確語境。
 _LINE_RE = re.compile(
-    r"(?<![A-Za-z/.])(?:line|賴)(?!\.)\s*(?:id)?\s*(?:是|為)?\s*[:：]?\s*(@?[A-Za-z0-9][A-Za-z0-9._-]{2,29})",
+    r"(?<![A-Za-z/.])(?:line|(?<![信依仰抵耍誣])賴)(?!\.)"
+    r"(\s*(?:id|好友|帳號)?\s*(?:是|為|加|搜尋|找)?\s*[:：]?\s*)(@?[A-Za-z0-9][A-Za-z0-9._-]{2,29})",
     re.IGNORECASE,
 )
+_LINE_CONNECTOR_RE = re.compile(r"id|好友|帳號|[是為加找:：]|搜尋", re.IGNORECASE)
+_LINE_ADD_BEFORE_RE = re.compile(r"(?:加|搜尋|找)[^,。!?;\n]{0,8}$")
+# LINE 後面接這些字是產品或功能名稱，不是 ID（LINE Pay、LINE Bank…）
+_LINE_NOT_ID = frozenset({"pay", "bank", "today", "points", "point", "music", "tv", "shopping", "store", "taxi",
+                          "app", "official", "group", "call", "out", "id", "http", "https", "www"})
+
+
+def _find_line_ids(msg: str) -> list[str]:
+    """訊息裡明確給出的 LINE ID：ID 以 @ 開頭，或有「ID／是／：／加／搜尋」語境（「加我LINE xxx」「LINE ID 是 xxx」）。"""
+    found = []
+    for m in _LINE_RE.finditer(msg):
+        cand = m.group(2).rstrip(".-")
+        if len(cand) < 3 or cand.lstrip("@").lower() in _LINE_NOT_ID or cand.lower().startswith(("http", "www")):
+            continue
+        if cand.startswith("@") or _LINE_CONNECTOR_RE.search(m.group(1)) or _LINE_ADD_BEFORE_RE.search(msg[:m.start()]):
+            found.append(cand)
+    return found
+
+
+def _line_id_in_text(line_id: str, text_lower: str) -> bool:
+    """LINE ID 必須是原文裡完整的一段：前後不能還接著 ID 可用的字元（demo 不能對到 @demo_invest01）。"""
+    core = re.escape(line_id.lstrip("@").lower())
+    return re.search(rf"(?<![a-z0-9._-]){core}(?![a-z0-9_]|[.-][a-z0-9_])", text_lower) is not None
+
+
 # 網址只能有 ASCII 字元（RFC 3986）。訊息先經過 NFKC，全形逗號會變成半形，
 # 所以不能用「排除全形標點」的寫法，否則「網址 https://a.com/x，快點」會把後面的中文一起抓進來。
 _URL_CHARS = r"[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]"
@@ -191,7 +295,11 @@ _URL_FIND_RE = re.compile(
     rf"\.(?:com|net|org|tw|cc|xyz|top|vip|info|io|app|shop|club|me|example)(?:/{_URL_CHARS}*)?",
     re.IGNORECASE,
 )
-_NAME_RE = re.compile(r"戶名\s*(?:是|為|叫|寫)?\s*[:：]?\s*([一-鿿A-Za-z（）()]{2,20})")
+# 英文戶名中間可以有空白（Wang Xiao Ming），最多 5 個字；中文或中英混寫不含空白
+_NAME_RE = re.compile(
+    r"戶名\s*(?:是|為|叫|寫)?\s*[:：]?\s*"
+    r"([A-Za-z]+(?:[ .'-]{1,2}[A-Za-z]+){0,4}(?![一-鿿A-Za-z])|[一-鿿A-Za-z（）()]{2,20})"
+)
 _NAME_STOPWORDS = ("帳號", "帳戶", "銀行", "代碼", "匯", "轉", "請", "喔", "啦", "哦", "呢", "唷", "耶", "嗎", "啊", "呀")
 
 # 話術手法固定分類：規則和 LLM 都只能用這些標籤，後台才能統計，也不會出現一堆同義重複
@@ -203,10 +311,10 @@ TACTIC_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("要求保密", ("不要告訴", "保密", "偵查不公開", "不能跟家人")),
     ("威脅恐嚇", ("拘提", "通緝", "逮捕", "凍結", "法律責任")),
     ("要求先付費", ("驗證金", "保證金", "手續費", "儲值", "入金", "解凍金")),
-    ("誘導加 LINE 私聊", ("line", "加賴")),
+    ("誘導加 LINE 私聊", ("line", "lineid", "加賴")),
     ("要求匯款轉帳", ("匯款", "轉帳", "匯到", "存入")),
     ("要求操作ATM或網銀", ("atm", "網銀", "網路銀行")),
-    ("附上可疑連結", ("http", "www.", "連結", "點擊")),
+    ("附上可疑連結", ("http://", "https://", "www.", "連結", "點擊")),
     ("索取驗證碼或密碼", ("驗證碼", "密碼", "otp")),
 ]
 TACTIC_LABELS = tuple(label for label, _ in TACTIC_RULES)
@@ -236,7 +344,7 @@ def normalize_tactic(raw: Any) -> str | None:
         return t
     lowered = t.lower()
     for label, kws in _TACTIC_SYNONYMS:
-        if any(k in lowered for k in kws):
+        if any(keyword_hit(k, lowered) for k in kws):
             return label
     return None
 
@@ -271,7 +379,9 @@ def find_bad_account(message: str) -> str | None:
     mentions_account = "帳號" in msg or "帳戶" in msg
     for m in _DIGIT_RUN_RE.finditer(msg):
         code, digits = split_code_account(m.group(1))
-        if not (code or mentions_account) or re.fullmatch(r"09\d{8}", digits):
+        if not (code or mentions_account) or _MOBILE_RE.fullmatch(digits):
+            continue
+        if not _looks_like_account(msg, m.start(1), m.end(1)):
             continue
         if 6 <= len(digits) < 10 or len(digits) > 16:
             return digits
@@ -286,20 +396,20 @@ def extract_intel_by_rules(scammer_messages: list[str]) -> dict[str, Any]:
         found_account = False
         code_in_msg = False
 
-        # 1)＋2) 帳號（可帶銀行代碼前綴；排除 09 開頭 10 碼的手機號碼）
+        # 1)＋2) 帳號（可帶銀行代碼前綴；排除手機號碼，以及前後文看起來是電話、訂單編號、金額的數字）
         for m in _ACCOUNT_RE.finditer(msg):
             code, digits = split_code_account(m.group(1))
             acct = normalize_account(digits)
-            if acct and not re.fullmatch(r"09\d{8}", acct):
+            if acct and not _MOBILE_RE.fullmatch(acct) and _looks_like_account(msg, m.start(1), m.end(1)):
                 intel["account"] = acct
                 found_account = True
                 if code:
                     intel["bank_code"] = code
                     code_in_msg = True
         # 3) 銀行代碼提示，或同一則訊息裡有帳號時才用銀行名稱推代碼（避免「去郵局」被當成收款銀行）
-        hint = _CODE_HINT_RE.search(msg)
+        hint = _find_bank_code_hint(msg)
         if hint:
-            intel["bank_code"] = hint.group(1) or hint.group(2)
+            intel["bank_code"] = hint
         elif found_account and not code_in_msg:
             # 這則訊息有新帳號但沒寫代碼：用同一則裡的銀行名稱推（沒寫就沿用之前的）
             intel["bank_code"] = _bank_code_from_name(msg) or intel["bank_code"]
@@ -309,17 +419,15 @@ def extract_intel_by_rules(scammer_messages: list[str]) -> dict[str, Any]:
             if name:
                 intel["account_name"] = name
         # 5) LINE ID
-        for m in _LINE_RE.finditer(msg):
-            cand = m.group(1)
-            if not cand.lower().startswith(("http", "www")):
-                intel["line_id"] = cand
+        for cand in _find_line_ids(msg):
+            intel["line_id"] = cand
         # 6) 網址
         for m in _URL_FIND_RE.finditer(msg):
             intel["url"] = m.group(0).rstrip(".,;:!?")
 
     all_text = "\n".join(_nfkc(m) for m in scammer_messages)
     lowered = all_text.lower()
-    intel["tactics"] = [label for label, kws in TACTIC_RULES if any(k in lowered for k in kws)]
+    intel["tactics"] = [label for label, kws in TACTIC_RULES if any(keyword_hit(k, lowered) for k in kws)]
     if all_text.strip():
         judged = rule_based_judge(all_text)
         if judged["is_scam"]:

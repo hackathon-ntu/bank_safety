@@ -1,7 +1,8 @@
 """畫面流程自動測試（Streamlit AppTest，MOCK 模式，不用開瀏覽器）。
 
 執行（在專案根目錄）：python tests/test_ui.py
-流程：首頁範例 → AI 判斷 → 交給阿嬤 → 詐騙方輸入帳號 → 右側情資 → 結束對話 → 銀行後台審核 → 載入 demo → 清空。
+流程：首頁範例 → AI 判斷 → 交給阿嬤 → 詐騙方輸入帳號 → 右側情資 → 結束對話 → 銀行後台審核
+（含排除後再次被回報重新開啟、管理密碼）→ 載入 demo → 清空。
 最後一行 FAILED: 0 代表全部通過。測試資料寫在暫存資料夾，不會動到 data/intel.json。
 """
 import os, sys, json, tempfile
@@ -12,6 +13,7 @@ os.chdir(root)
 sys.path.insert(0, root)
 os.environ["MOCK_LLM"] = "1"
 os.environ["INTEL_PATH"] = os.path.join(tempfile.mkdtemp(), "intel.json")
+os.environ["ADMIN_PASSWORD"] = ""  # 先當作沒設管理密碼（不受本機 .env 影響）；密碼流程在後面另外測
 from streamlit.testing.v1 import AppTest
 
 failed = 0
@@ -80,7 +82,10 @@ table = next(md.value for md in pg.markdown if "LINE ID" in md.value)
 check("中國信託" in table and "hxxps://pay[.]fake[.]example/a" in table, "panel shows bank name + defanged url")
 chat_md = " ".join(md.value for md in pg.markdown)
 check("https://pay.fake.example" not in chat_md, "no clickable raw URL anywhere on the page")
-check(any("100%" in p.value["text"] if isinstance(p.value, dict) else False for p in pg.get("progress")) or True, "progress rendered")
+from core.grandma import intel_completeness
+want = f"情資完整度 {int(intel_completeness(it) * 100)}%"
+progress_texts = [p.proto.text for p in pg.get("progress")]
+check(want in progress_texts and int(intel_completeness(it) * 100) >= 80, f"progress shows completeness {progress_texts} (want {want})")
 
 # 存檔確認
 from core import store
@@ -98,6 +103,20 @@ empty.run()
 check(not empty.exception and any("目前沒有對話" in i.value for i in empty.info), "empty state")
 btn(empty, "直接開新對話").click().run()
 check(not empty.exception and empty.session_state["conv"]["messages"] == [], "direct new conversation")
+# 空對話不存檔：連開 3 場都不會灌水「對話場數」
+for _ in range(2):
+    again = AppTest.from_file(os.path.join(root, "pages/1_阿嬤對話.py"), default_timeout=30)
+    again.run()
+    btn(again, "直接開新對話").click().run()
+check(len(store.list_conversations()) == 1, f"empty conversations not persisted ({len(store.list_conversations())})")
+bk0 = AppTest.from_file(os.path.join(root, "pages/2_銀行情資後台.py"), default_timeout=30)
+bk0.run()
+check({m.label: m.value for m in bk0.metric}.get("對話場數") == "1", "KPI ignores empty conversations")
+# 送出第一則訊息之後才算一場
+empty.text_area[0].input("你好，這裡是客服中心")
+btn(empty, "送出").click().run()
+check(not empty.exception and len(store.list_conversations()) == 2
+      and store.get_conversation(empty.session_state["conv"]["id"]) is not None, "conversation persisted on first message")
 
 # ---- 銀行情資後台：剛剛那場手動對話 ----
 BACKEND = os.path.join(root, "pages/2_銀行情資後台.py")
@@ -106,7 +125,7 @@ bk.run()
 check(not bk.exception, f"backend loads {bk.exception}")
 metrics = {m.label: m.value for m in bk.metric}
 print("  metrics:", metrics)
-check(metrics.get("可疑帳戶") == "1" and metrics.get("對話場數") == "2", "KPI counts manual conversation")
+check(metrics.get("可疑帳戶") == "1" and metrics.get("對話場數") == "2", "KPI counts conversations that have messages")
 check(any("警示帳戶" in c.value for c in bk.caption), "disclaimer: not 警示帳戶")
 check(bk.selectbox(key="selected_account").value == "99990000123456", "account selectable")
 page_md = " ".join(md.value for md in bk.markdown)
@@ -123,10 +142,61 @@ check("🚨 列入第二類監控" not in labels and "↩️ 改回待審核" in
 btn(bk, "↩️ 改回待審核").click().run()
 check(store.list_accounts()[0]["status"] == store.STATUS_PENDING, "back to pending")
 
+# 排除（誤報）之後又被另一場對話回報 → 自動回到待審核，列表與明細看得出來
+btn(bk, "✅ 排除（誤報）").click().run()
+check(store.list_accounts()[0]["status"] == store.STATUS_DISMISSED
+      and {m.label: m.value for m in bk.metric}.get("可疑帳戶") == "0", "dismissed account leaves the KPI")
+check("♻️" not in " ".join(md.value for md in bk.markdown), "no reopen marker before re-report")
+again_conv = store.new_conversation("一樣匯到 822-99990000123456")
+again_conv["intel"] = {"account": "99990000123456", "bank_code": "822"}
+store.save_conversation(again_conv)
+bk.run()
+acc0 = store.list_accounts()[0]
+check(not bk.exception and acc0["status"] == store.STATUS_PENDING and acc0["count"] == 2, f"re-reported dismissed account reopened {acc0['status']}")
+metrics = {m.label: m.value for m in bk.metric}
+check(metrics.get("可疑帳戶") == "1" and metrics.get("跨對話重複出現") == "1", f"reopened account back in KPI {metrics}")
+df = bk.dataframe[0].value
+check("備註" in df.columns and "重新開啟" in str(df["備註"].iloc[0]) and "待審核" in str(df["狀態"].iloc[0]),
+      f"account list shows reopen note {df[['狀態', '備註']].values.tolist()}")
+page_md = " ".join(md.value for md in bk.markdown)
+check("♻️ 重新開啟" in page_md and again_conv["id"] in page_md, "account detail shows when/why it was reopened")
+
 # 狀態篩選：已排除 → 沒有帳戶
 bk.radio(key="status_filter").set_value(store.STATUS_DISMISSED).run()
 check(not bk.exception and any("沒有符合條件" in c.value for c in bk.caption), "status filter")
 bk.radio(key="status_filter").set_value("全部").run()
+
+# ---- 管理密碼：有設 ADMIN_PASSWORD 時，載入 demo／清空／下載要先解鎖 ----
+ADMIN_ACTIONS = {"載入 demo 資料", "清空"}
+check(ADMIN_ACTIONS <= {b.label for b in bk.button} and len(bk.get("download_button")) == 1
+      and len(bk.text_input) == 0, "no password set: data management available as before")
+os.environ["ADMIN_PASSWORD"] = "s3cret-密碼"
+lk = AppTest.from_file(BACKEND, default_timeout=30)
+lk.run()
+check(not lk.exception and not (ADMIN_ACTIONS & {b.label for b in lk.button})
+      and len(lk.get("download_button")) == 0 and len(lk.checkbox) == 0, "locked: demo/reset/download hidden")
+check(len(lk.text_input) == 1 and any("管理密碼" in i.value for i in lk.info), "locked: password prompt shown")
+check(lk.selectbox(key="selected_account").value == "99990000123456", "locked: accounts still viewable")
+n_before = len(store.list_conversations())
+lk.text_input[0].input("wrong")
+btn(lk, "解鎖").click().run()
+check(any("密碼錯誤" in e.value for e in lk.error) and not (ADMIN_ACTIONS & {b.label for b in lk.button})
+      and len(lk.get("download_button")) == 0, "wrong password stays locked")
+lk.text_input[0].input("s3cret-密")  # 只對前半也不行
+btn(lk, "解鎖").click().run()
+check(not (ADMIN_ACTIONS & {b.label for b in lk.button}), "password prefix rejected")
+lk.text_input[0].input("s3cret-密碼")
+btn(lk, "解鎖").click().run()
+check(not lk.exception and ADMIN_ACTIONS <= {b.label for b in lk.button}
+      and len(lk.get("download_button")) == 1 and len(lk.text_input) == 0, "correct password unlocks data management")
+check(len(store.list_conversations()) == n_before, "unlocking does not touch the data")
+btn(lk, "🔒 重新上鎖").click().run()
+check(not (ADMIN_ACTIONS & {b.label for b in lk.button}) and len(lk.text_input) == 1, "re-lock hides actions again")
+other = AppTest.from_file(BACKEND, default_timeout=30)  # 另一個瀏覽器 session 不會因為別人解鎖而解鎖
+other.run()
+check(not (ADMIN_ACTIONS & {b.label for b in other.button}), "unlock is per session")
+os.environ["ADMIN_PASSWORD"] = ""
+bk.run()
 
 # ---- 載入 demo 資料 ----
 demo_exists = store.DEMO_PATH.exists()
