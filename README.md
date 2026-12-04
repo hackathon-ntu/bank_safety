@@ -147,6 +147,7 @@ MOCK_LLM=0 python -m simulator.run_eval --save --fresh --intel-path data/demo_in
 | `python tests/test_core.py` | 判斷、阿嬤、情資規則、存檔計數、JSON 修正、限流與重試（約 10 秒） | 不用 |
 | `python tests/test_simulator.py` | 模擬詐騙方（問句判斷、耐心值與結束原因）、洩漏／宣稱匯款偵測、對打、存進後台的跨對話計數、評測命令列與防呆 | 不用 |
 | `python tests/test_ui.py` | 首頁 → 阿嬤對話 → 結束對話 → 銀行後台審核（含重新開啟、管理密碼）→ 載入 demo → 清空（不用開瀏覽器） | 不用 |
+| `python tests/test_line_bot.py` | 阿嬤 LINE webhook：簽章驗證、文字／截圖／聊天記錄檔／指令／群組／重送、送給 LINE 的請求格式（不連 LINE） | 不用 |
 | `python tests/smoke_bedrock.py` | 真的呼叫 Bedrock 一次，確認憑證與模型 ID 可用 | 要 |
 
 前三個最後一行顯示 `FAILED: 0` 代表全過；`smoke_bedrock` 顯示 ✅ 代表 Bedrock 正常。改了 `core/` 之後記得跑一次。
@@ -246,3 +247,44 @@ streamlit run app.py                                   # 介面（http://localho
 - 截圖判斷與新型手法分析需要 Bedrock（`MOCK_LLM=0`）。
 - 風險評分預設把模擬對打也算進去（demo 資料全是模擬的）；`RISK_INCLUDE_SIMULATOR=0` 可排除。
 - 新增測試：`tests/test_risk.py`、`tests/test_api.py`、`tests/test_citizen.py`、`tests/test_patterns.py`（都不需要 AWS）。
+
+---
+
+## 阿嬤 LINE bot（接真的 LINE 官方帳號）
+
+民眾加官方帳號好友，傳文字、截圖或 LINE 聊天記錄檔（.txt）給阿嬤，阿嬤回覆是不是詐騙；詐騙方的帳號、
+LINE ID、電話、網址存成「民眾回報」，銀行情資後台馬上看得到。判斷邏輯跟「阿嬤 民眾LINE」頁一樣（`core/citizen.py`），
+webhook 在 `api/line_bot.py`，跟雷神 API 跑在同一個伺服器（port 8000）。
+
+**一次性設定**
+
+1. LINE Official Account Manager：設定 → Messaging API → 啟用。
+2. LINE Developers Console → 這個 channel：
+   - Basic settings 的 **Channel secret** → `.env` 的 `LINE_CHANNEL_SECRET`
+   - Messaging API 分頁最下面 **Channel access token (long-lived)** 按 Issue → `.env` 的 `LINE_CHANNEL_ACCESS_TOKEN`
+3. Official Account Manager → 設定 → 回應設定：**關掉「自動回應訊息」**（不然 LINE 的罐頭回覆會跟阿嬤搶著回），打開 Webhook。
+4. 安裝通道工具（LINE 只送 HTTPS 公開網址，連不到你的 localhost），擇一：
+   - `cloudflared`：不用註冊，但每次重開網址都會變。`winget install --id Cloudflare.cloudflared`
+   - `ngrok`：要註冊拿 authtoken，免費版有一個固定網域，webhook 網址設一次就好（demo 當天建議用這個）
+
+**每次測試**
+
+```powershell
+# 視窗 1：API 伺服器（含 LINE webhook）
+.venv\Scripts\python.exe -m uvicorn api.server:app --port 8000
+# 視窗 2：通道，會印出 https://xxxx.trycloudflare.com（ngrok 是 ngrok http 8000）
+cloudflared tunnel --url http://localhost:8000
+# 視窗 3（選用）：銀行情資後台，看民眾回報進來
+streamlit run app.py
+```
+
+5. Developers Console → Messaging API → Webhook URL 填 `https://<通道網址>/line/webhook` → **Update** → **Verify** 顯示 Success；
+   打開 **Use webhook**。
+6. 手機掃 Messaging API 分頁的 QR code 加好友，傳一則詐騙訊息試試（可以用 `data/sample_messages.json` 裡的）。
+
+- `MOCK_LLM=1` 也能測：文字用關鍵字規則判斷；截圖要 `MOCK_LLM=0` 才讀得到字。
+- 只回一對一聊天；圖文選單按鈕用「傳送文字」動作送出「幫我看這則訊息」「怎麼截圖」，阿嬤會回教學。
+- 只用 Reply API（免費）。判斷時聊天室會顯示「輸入中」。
+- 沒反應時看視窗 1 的 log：`401` = Channel secret 不對；`LINE 回覆失敗：HTTP 401` = access token 不對。
+- Bedrock 限流器是每個程式各自一個：LINE bot（uvicorn）和 Streamlit 同時呼叫 Bedrock 可能撞到每秒 1 次的上限（會自動重試，只是比較慢）。
+- 測試：`python tests/test_line_bot.py`（不連 LINE、不用 AWS）。
