@@ -23,7 +23,7 @@ import re
 import streamlit as st
 
 from core import bedrock, patterns, risk, store
-from core.grandma import defang_url
+from core.grandma import code_span, defang_url
 from core.grandma import safe_markdown as safe_md
 from core.personas import get_persona
 from core.phones import format_phone
@@ -37,10 +37,6 @@ ORIGIN_LABEL = {store.ORIGIN_SIMULATOR: "模擬對打", store.ORIGIN_MANUAL: "�
 INPUT_LABEL = {"text": "文字", "image": "截圖", "file": "檔案"}
 API_DOCS_URL = "http://localhost:8000/docs"
 API_RUN_CMD = ".venv/bin/uvicorn api.server:app --port 8000"
-
-
-def code_span(value: str) -> str:
-    return "`" + str(value).replace("`", "'") + "`"
 
 
 def short_time(ts: str | None) -> str:
@@ -189,12 +185,13 @@ with tab_acc:
             bank = f"{acc['bank_code']}（{acc.get('bank_name', '')}）" if acc.get("bank_code") else "—"
             rows = [
                 ("銀行", bank),
-                ("帳號", code_span(acc["account"])),
+                # 表格裡的情資欄位一律用 code_span(…, table=True)：戶名、詐騙類型可能含「|」或換行，會打亂表格
+                ("帳號", code_span(acc["account"], table=True)),
                 ("風險", f"{risk_label(acc)}｜" + "；".join(safe_md(r) for r in acc["risk"]["reasons"])),
-                ("戶名", "、".join(code_span(n) for n in acc.get("account_names") or []) or "—"),
-                ("詐騙類型", "、".join(acc.get("scam_types") or []) or "—"),
-                ("話術手法", "、".join(code_span(t) for t in acc.get("tactics") or []) or "—"),
-                ("電話", "、".join(code_span(format_phone(p)) for p in acc.get("phones") or []) or "—"),
+                ("戶名", "、".join(code_span(n, table=True) for n in acc.get("account_names") or []) or "—"),
+                ("詐騙類型", "、".join(code_span(t, table=True) for t in acc.get("scam_types") or []) or "—"),
+                ("話術手法", "、".join(code_span(t, table=True) for t in acc.get("tactics") or []) or "—"),
+                ("電話", "、".join(code_span(format_phone(p), table=True) for p in acc.get("phones") or []) or "—"),
                 ("民眾回報", f"{len(acc.get('report_ids') or [])} 筆（{acc['risk']['public_reporters']} 位民眾）"),
                 ("雷神", (
                     f"{acc['raytheon_status']}"
@@ -209,7 +206,7 @@ with tab_acc:
                 rows.append((
                     "重新開啟",
                     f"曾於 {short_time(acc.get('dismissed_at'))} 排除（誤報），"
-                    f"{short_time(acc['reopened_at'])} 因對話 {code_span(acc.get('reopened_by') or '—')} 再次回報，自動改回待審核",
+                    f"{short_time(acc['reopened_at'])} 因對話 {code_span(acc.get('reopened_by') or '—', table=True)} 再次回報，自動改回待審核",
                 ))
             st.markdown("| 欄位 | 內容 |\n|---|---|\n" + "\n".join(f"| {k} | {v} |" for k, v in rows))
 
@@ -436,11 +433,11 @@ with tab_pattern:
             n_conv = len(card.get("conversation_ids") or [])
             n_rep = len(card.get("report_ids") or [])
             rows = [
-                ("關鍵字", "、".join(code_span(k) for k in card.get("keywords") or []) or "—"),
+                ("關鍵字", "、".join(code_span(k, table=True) for k in card.get("keywords") or []) or "—"),
                 ("案例", f"{len(card.get('member_ids') or [])} 筆（臥底對話 {n_conv}、民眾回報 {n_rep}）"),
-                ("關聯帳戶", "、".join(code_span(a) for a in card.get("accounts") or []) or "—"),
-                ("LINE ID", "、".join(code_span(x) for x in card.get("line_ids") or []) or "—"),
-                ("電話", "、".join(code_span(format_phone(x)) for x in card.get("phones") or []) or "—"),
+                ("關聯帳戶", "、".join(code_span(a, table=True) for a in card.get("accounts") or []) or "—"),
+                ("LINE ID", "、".join(code_span(x, table=True) for x in card.get("line_ids") or []) or "—"),
+                ("電話", "、".join(code_span(format_phone(x), table=True) for x in card.get("phones") or []) or "—"),
                 ("給雷神的規則建議", safe_md(card.get("suggested_rule") or "—")),
             ]
             st.markdown("| 欄位 | 內容 |\n|---|---|\n" + "\n".join(f"| {k} | {v} |" for k, v in rows))

@@ -439,13 +439,32 @@ def extract_intel_by_rules(scammer_messages: list[str]) -> dict[str, Any]:
     return intel
 
 
+# 明確的詐騙類型。「其他詐騙」和 LLM 自己寫的分類外文字都算籠統，不能蓋掉已經判出來的明確類型。
+_SPECIFIC_SCAM_TYPES = frozenset(t for t in SCAM_TYPES if t not in ("其他詐騙", "非詐騙"))
+
+
+def _newer_scam_type(old: str | None, new: str | None) -> str | None:
+    """詐騙類型以新的為準；但新的是空值或籠統的值（其他詐騙…）、舊的是明確類型時，保留舊的。
+
+    明確類型之間仍然是新的蓋掉舊的（後面的回合看到的對話比較完整），不做投票。
+    """
+    if not new or (old in _SPECIFIC_SCAM_TYPES and new not in _SPECIFIC_SCAM_TYPES):
+        return old or None
+    return new
+
+
 def merge_intel(old: dict[str, Any] | None, new: dict[str, Any] | None) -> dict[str, Any]:
-    """累積情資：新值不是 None 就覆蓋舊值；tactics 取聯集並保留順序。"""
+    """累積情資：新值不是 None 就覆蓋舊值；tactics 取聯集並保留順序。
+
+    scam_type 例外：已經有明確類型時，不會被「其他詐騙」這類籠統的值蓋掉（見 _newer_scam_type）。
+    """
     merged = empty_intel()
     for src in (old or {}, new or {}):
         for f in INTEL_FIELDS:
             if f == "tactics":
                 merged["tactics"] = list(dict.fromkeys(merged["tactics"] + list(src.get("tactics") or [])))
+            elif f == "scam_type":
+                merged[f] = _newer_scam_type(merged[f], src.get(f))
             elif src.get(f):
                 merged[f] = src[f]
     return merged
@@ -456,8 +475,9 @@ def _combine(rule_intel: dict[str, Any], llm_intel: dict[str, Any]) -> dict[str,
     out = empty_intel()
     for f in ("bank_code", "account", "line_id", "url"):
         out[f] = rule_intel.get(f) or llm_intel.get(f)
-    for f in ("account_name", "scam_type"):
-        out[f] = llm_intel.get(f) or rule_intel.get(f)
+    out["account_name"] = llm_intel.get("account_name") or rule_intel.get("account_name")
+    # 詐騙類型以 LLM 為準；但 LLM 只給得出籠統的值、規則判得出明確類型時，用規則的
+    out["scam_type"] = _newer_scam_type(rule_intel.get("scam_type"), llm_intel.get("scam_type"))
     out["tactics"] = list(dict.fromkeys((llm_intel.get("tactics") or []) + (rule_intel.get("tactics") or [])))[:10]
     return out
 
@@ -482,6 +502,19 @@ def safe_markdown(text: str) -> str:
     text = re.sub(r"(?i)www\.", "www[.]", text)
     text = re.sub(r"([\\`*_\[\]<>#|~$])", r"\\\1", text)
     return text.replace("\n", "  \n")
+
+
+def code_span(value: Any, table: bool = False) -> str:
+    """把不可信的情資欄位（戶名、LINE ID、網址、詐騙類型、話術…）包成 Markdown 行內程式碼再顯示。
+
+    反引號換成單引號（不然會提早結束程式碼區段）、換行與連續空白換成一個空白（換行會打斷表格列與清單項目）。
+    table=True 用在 Markdown 表格的儲存格：「|」要寫成「\\|」才不會被當成欄位分隔（GFM 規定在行內程式碼裡也一樣）；
+    表格外面的行內程式碼不需要跳脫，照原樣顯示。
+    """
+    text = re.sub(r"\s+", " ", str(value).replace("`", "'")).strip()
+    if table:
+        text = text.replace("|", "\\|")
+    return "`" + text + "`"
 
 
 # ---------------------------------------------------------------------------
@@ -544,6 +577,46 @@ FALLBACK_REPLIES = [
 
 # MOCK 模式：先回應詐騙方最新那則訊息，沒什麼好回應的才依「還缺哪個情資」追問。
 # 追問台詞不能預設對方講過什麼（例如對方沒給網址，就不能說網址點不開）。
+#
+# 第一句例外：對方才剛開場就直接問帳號很突兀，所以先對開場內容有反應，下一句才開始追問。
+# 依開場白裡的關鍵字挑台詞（由上往下第一組命中的），每組台詞只能提到那組關鍵字代表的事；都沒命中用最後的通用台詞。
+# 台詞不帶收款資訊的問句，也不用拖延理由（留給後面用），模擬詐騙方會把它當成「願意配合」而繼續推進劇情。
+_MOCK_OPENING: list[tuple[tuple[str, ...], list[str]]] = [
+    (("地檢署", "檢察官", "警察", "警官", "刑事局", "法院", "洗錢", "拘提", "通緝"), [  # 假檢警
+        "夭壽喔！怎麼會有這種事？阿嬤嚇到手都在抖捏。好好好，阿嬤配合，你說要按怎辦？",
+        "蛤？阿嬤聽了心臟砰砰跳捏，阿嬤平常都很守規矩啦。好啦好啦，阿嬤都配合，再來要做什麼？",
+    ]),
+    (("扣款", "分期"), [  # 解除分期付款
+        "蛤？會多扣阿嬤的錢喔？阿嬤買東西都是付現金捏，怎麼會這樣？好啦好啦，那要怎麼取消？",
+        "夭壽，阿嬤的錢要被扣掉喔？毋通啦，那是阿嬤的菜錢捏！好好好，你教阿嬤要怎麼弄。",
+    ]),
+    (("賣場", "買家", "賣貨便"), [  # 假網拍
+        "哎唷，阿嬤只是把舊衣服拿上去賣賣看捏，這個阿嬤不太會用。好啦好啦，那阿嬤要怎麼弄？",
+        "在上面賣東西阿嬤是第一次啦，很多都不會捏。好好好，阿嬤聽你的，再來要做什麼？",
+    ]),
+    (("投資", "飆股", "股票", "獲利", "穩賺", "報酬", "usdt", "虛擬貨幣", "加密貨幣"), [  # 假投資
+        "哎唷，阿嬤不懂這個捏，真的有那麼好賺喔？好啦好啦，你慢慢講，阿嬤聽聽看。",
+        "賺錢的事情喔？阿嬤只會跟會捏。好啊好啊，那個要怎麼弄？阿嬤聽你的。",
+    ]),
+]
+_MOCK_OPENING_DEFAULT = [
+    "蛤？你說什麼？阿嬤聽不太懂捏。好啦，你慢慢講，阿嬤在聽。",
+    "哎唷，你是哪一位啊？好好好，你講慢一點，阿嬤配合你。",
+]
+# 對話最後一則是阿嬤自己（對方還沒回話）時說的話：不能把上一則詐騙訊息再回應一次
+_MOCK_NUDGE = [
+    "喂？你還在嗎？阿嬤還在等你回話捏。",
+    "啊你怎麼都不講話？是不是阿嬤的手機又秀逗了？",
+]
+# 其他臥底角色（不是王阿嬤）的第一句與催促台詞：不能出現「阿嬤」，也不依開場白關鍵字分組
+_MOCK_OPENING_GENERIC = [
+    "蛤？怎麼會這樣？我有點被嚇到。好，你說，我要怎麼做？",
+    "嗯…我不太懂耶，你可以講清楚一點嗎？我先聽你說。",
+]
+_MOCK_NUDGE_GENERIC = [
+    "你還在嗎？我在等你回覆喔。",
+    "怎麼都沒回？是不是訊息沒傳出去？",
+]
 _MOCK_ASK: dict[str, list[str]] = {
     "account": [
         "好啦好啦，阿嬤相信你。啊錢是要匯去哪裡？帳號你一個字一個字講，阿嬤拿筆抄。",
@@ -651,10 +724,15 @@ def persona_lines(persona_id: str | None = None) -> dict[str, Any]:
     p = get_persona(persona_id)
     if p["id"] == DEFAULT_PERSONA:
         return {"opening": OPENING_REPLY, "fallback": FALLBACK_REPLIES, "ask": _MOCK_ASK,
-                "stall": _MOCK_STALL, "echo": _MOCK_ECHO}
+                "stall": _MOCK_STALL, "echo": _MOCK_ECHO,
+                "opening_react": _MOCK_OPENING, "opening_react_default": _MOCK_OPENING_DEFAULT,
+                "nudge": _MOCK_NUDGE}
     adv, stalls = p["advisor"], p["stalls"]
     return {
         "opening": p["opening"],
+        "opening_react": [],
+        "opening_react_default": _MOCK_OPENING_GENERIC,
+        "nudge": _MOCK_NUDGE_GENERIC,
         "fallback": [
             "不好意思，我手機剛剛當掉了，你剛剛說什麼？可以再講一次嗎？",
             "抱歉，我不知道按到什麼，訊息都不見了，你再傳一次給我。",
@@ -695,11 +773,22 @@ def _misread(digits: str) -> str:
     return "".join(s)
 
 
+def _mock_opening(message: str, lines_: dict[str, Any]) -> str:
+    """MOCK 臥底角色的第一句：對詐騙方的開場白有反應（王阿嬤見 _MOCK_OPENING；其他角色用通用台詞）。"""
+    lowered = _nfkc(message).lower()
+    lines = next((ls for kws, ls in lines_["opening_react"] if any(keyword_hit(k, lowered) for k in kws)),
+                 lines_["opening_react_default"])
+    return lines[len(message) % len(lines)]
+
+
 def _mock_output(history: list[dict[str, str]], rule_intel: dict[str, Any],
                  persona_id: str | None = None) -> dict[str, Any]:
     lines_ = persona_lines(persona_id)
     echo = lines_["echo"]
     turn = sum(1 for m in history if m["role"] == "grandma")
+    if history[-1]["role"] == "grandma":  # 對方還沒回話：催一下，不重複回應上一則詐騙訊息
+        nudge = lines_["nudge"]
+        return {"reply": nudge[turn % len(nudge)], "intel": rule_intel}
     scammer_msgs = [m["content"] for m in history if m["role"] == "scammer"]
     latest = scammer_msgs[-1]
     latest_intel = extract_intel_by_rules([latest])
@@ -727,9 +816,11 @@ def _mock_output(history: list[dict[str, str]], rule_intel: dict[str, Any],
         reply = echo["url"]
         return {"reply": reply, "intel": rule_intel}
 
-    # 2) 沒什麼好回應的：追問還缺的情資，都有了就拖延
+    # 2) 沒什麼好回應的：第一句先回應開場白；之後追問還缺的情資，都有了就拖延
     missing = [f for f in ("account", "bank_code", "account_name", "line_id", "url") if not rule_intel.get(f)]
-    if missing:
+    if turn == 0 and not prefix:
+        reply = _mock_opening(latest, lines_)
+    elif missing:
         lines = lines_["ask"][missing[0]]
         reply = prefix + lines[turn % len(lines)]
     else:

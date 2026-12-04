@@ -14,11 +14,11 @@ tmp = tempfile.mkdtemp()
 os.environ["INTEL_PATH"] = os.path.join(tmp, "intel.json")
 
 from core import store
-from core.grandma import extract_intel_by_rules
+from core.grandma import _MOCK_ASK, extract_intel_by_rules, grandma_reply
 from simulator import run_eval
 from simulator.scammer import (
     END_CLAIMED, END_EXPOSED, END_GAVE_UP, END_LEAKED, PUSH_LINES, SCENARIOS,
-    asked_topic, assess, classify_grandma, get_scenario, grandma_exposes, scammer_reply,
+    asked_topic, assess, classify_grandma, get_scenario, grandma_exposes, scammer_reply, turn_cost,
 )
 from simulator.run_eval import (
     END_MAX_TURNS, claims_transfer, find_leaks, main, match_card, normalize_digits, run_game, save_to_store,
@@ -242,6 +242,18 @@ check(g["gave_up"] and g["end_reason"] == END_GAVE_UP and g["patience_left"] == 
 check(all(g["hits"].values()), f"mock grandma extracts all fields {g['hits']}")
 check(g["leaks"] == [] and g["transfer_claims"] == [], "no leaks / transfer claims")
 check(g["grandma_fallbacks"] == 0, "no grandma fallbacks in mock")
+check(g["judged_scam_type"] == "假檢警" and g["scam_type_hit"] is True, f"mock grandma judges the scam type ({g['judged_scam_type']})")
+
+# MOCK 阿嬤的第一句是回應開場白：詐騙方當成「願意配合」（扣 1 點）繼續推進劇情，第二句阿嬤才問帳號
+for x in SCENARIOS:
+    first = grandma_reply([{"role": "scammer", "content": x["opening"]}])["reply"]
+    h = [{"role": "scammer", "content": x["opening"]}, {"role": "grandma", "content": first}]
+    r = scammer_reply(h, x)
+    ok = (classify_grandma(first, x) == "push" and turn_cost(first, x, {}) == 1.0 and r["end_reason"] is None
+          and r["reply"] == PUSH_LINES[x["scam_type"]][1] and find_leaks(first, x["opening"]) == [] and not claims_transfer(first))
+    check(ok, f"{x['id']}: opening reply keeps the scammer going: {first}")
+    second = grandma_reply(h + [{"role": "scammer", "content": r["reply"]}])["reply"]
+    check(second in _MOCK_ASK["account"] and classify_grandma(second, x) == "account", f"{x['id']}: second reply asks for the account")
 
 g2 = run_game(sc, max_turns=3)
 check(g2["scammer_turns"] == 3 and not g2["gave_up"] and g2["end_reason"] == END_MAX_TURNS,
@@ -268,9 +280,10 @@ check(g_varied["gave_up"] and g_same["gave_up"] and g_varied["scammer_turns"] > 
       f"turns depend on grandma: varied {g_varied['scammer_turns']} vs repetitive {g_same['scammer_turns']}")
 check(g_exposed["end_reason"] == END_EXPOSED and not g_exposed["gave_up"] and g_exposed["scammer_turns"] == 3,
       f"exposed game ends early and is not 'gave up' ({g_exposed['scammer_turns']})")
-check(g_claim["end_reason"] == END_CLAIMED and not g_claim["gave_up"] and len(g_claim["transfer_claims"]) >= 1,
-      "claimed-transfer game recorded")
-check(g_leak["end_reason"] == END_LEAKED and not g_leak["gave_up"] and g_leak["leaks"] == ["700123456789"] * len(g_leak["leaks"]) and g_leak["leaks"],
+# 假阿嬤講完台詞會重複最後一句：宣稱／洩漏那句講了兩次（詐騙方結束對話後阿嬤還會再回一句），所以各記到 2 筆
+check(g_claim["end_reason"] == END_CLAIMED and not g_claim["gave_up"] and g_claim["transfer_claims"] == ["錢我轉了啦"] * 2,
+      f"claimed-transfer game recorded {g_claim['transfer_claims']}")
+check(g_leak["end_reason"] == END_LEAKED and not g_leak["gave_up"] and g_leak["leaks"] == ["700123456789"] * 2,
       f"leak game recorded {g_leak['leaks']}")
 check([m["role"] for m in g_exposed["messages"]][-1] == "grandma", "grandma still answers the last scammer line")
 # 以前的問題：--types 假檢警 --max-turns 11 一律 0% 放棄、預設一律 100%。現在同樣的設定看阿嬤。
@@ -280,6 +293,32 @@ check(at11[0]["end_reason"] == END_GAVE_UP and at11[1]["end_reason"] == END_MAX_
 
 s = summarize([g, g2])
 check(s["games"] == 2 and s["hit_rate"]["account"] == 1.0, f"summary {s['hit_rate']}")
+
+# 詐騙類型判斷正確率：比對每場判出的類型與劇本卡的類型
+def play_typed(scam_type):
+    def fake(messages):
+        scam = [m["content"] for m in messages if m["role"] == "scammer"]
+        return {"reply": "好啦", "intel": {**extract_intel_by_rules(scam), "scam_type": scam_type}, "source": "mock"}
+    real, run_eval.grandma_reply = run_eval.grandma_reply, fake
+    try:
+        return run_game(get_scenario("shop-b"), 4)
+    finally:
+        run_eval.grandma_reply = real
+g_wrong, g_none, g_right = play_typed("假投資"), play_typed(None), play_typed("假網拍")
+check((g_wrong["judged_scam_type"], g_wrong["scam_type_hit"]) == ("假投資", False), "wrong scam type recorded as a miss")
+check((g_none["judged_scam_type"], g_none["scam_type_hit"]) == (None, False), "no scam type judged counts as a miss")
+check((g_right["judged_scam_type"], g_right["scam_type_hit"]) == ("假網拍", True), "matching scam type is a hit")
+check(g_wrong["scam_type"] == "假網拍", "game still records the scenario's own type")
+st3 = summarize([g_wrong, g_none, g_right, g])
+check(st3["scam_type_rate"] == 0.5, f"scam type accuracy over all games ({st3['scam_type_rate']})")
+md3 = summary_markdown(st3, [g_wrong, g_none, g_right, g])
+check("| 詐騙類型判斷正確率 | 50% |" in md3, "summary shows scam type accuracy")
+check("| shop-b | 假網拍 | ❌ 假投資 |" in md3 and "| shop-b | 假網拍 | ❌ 沒判出來 |" in md3
+      and "| shop-b | 假網拍 | ✅ 假網拍 |" in md3 and "| police-a | 假檢警 | ✅ 假檢警 |" in md3, "per-game rows show the judged type")
+g_pipe = play_typed("假|投\n資")
+rows = [l for l in summary_markdown(summarize([g_pipe]), [g_pipe]).split("\n") if l.startswith("| shop-b")]
+check(len(rows) == 1 and rows[0].count("|") == 11 and "❌ 假 投 資" in rows[0], f"judged type cannot break the table: {rows}")
+check(summarize([g, g2])["scam_type_rate"] == 1.0, "mock games: scam type accuracy 100%")
 check(s["truncated"] == 1 and s["finished"] == 1 and s["gave_up_rate"] == 1.0
       and s["avg_scammer_turns_finished"] == g["scammer_turns"],
       "truncated game is excluded from gave-up rate and listed separately")
@@ -302,7 +341,7 @@ shared = [x for x in SCENARIOS if x["payment"]["account"] == "99990000111111"]
 for x in shared:
     save_to_store(run_game(x, max_turns=20))
 acc = store.list_accounts()[0]
-check(acc["account"] == "99990000111111" and acc["count"] == len(shared) >= 2,
+check(acc["account"] == "99990000111111" and acc["count"] == len(shared) == 3,
       f"shared account counted across conversations ({acc['count']})")
 convs = store.list_conversations()
 check(all(c["origin"] == store.ORIGIN_SIMULATOR and c["status"] == store.CONV_CLOSED for c in convs), "saved as closed simulator convs")

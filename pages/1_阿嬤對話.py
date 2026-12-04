@@ -18,7 +18,7 @@ from pathlib import Path
 import streamlit as st
 
 from core import store
-from core.grandma import bank_name, defang_url, grandma_reply, intel_completeness, merge_intel
+from core.grandma import bank_name, code_span, defang_url, grandma_reply, intel_completeness, merge_intel
 from core.personas import DEFAULT_PERSONA, PERSONAS, get_persona
 from core.phones import extract_phones, format_phone
 from ui import line_ui, theme
@@ -66,10 +66,6 @@ st.markdown(
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
-
-
-def code_span(value: str) -> str:
-    return "`" + str(value).replace("`", "'") + "`"
 
 
 def persona_label(pid: str) -> str:
@@ -205,7 +201,7 @@ with right:
         ("話術類型", intel.get("scam_type")),
     ]
     table = "| 欄位 | 內容 |\n|---|---|\n" + "\n".join(
-        f"| {label} | {code_span(v) if v else '—'} |" for label, v in rows
+        f"| {label} | {code_span(v, table=True) if v else '—'} |" for label, v in rows
     )
     st.markdown(table)
 

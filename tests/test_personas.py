@@ -103,6 +103,9 @@ for pid, p in PERSONAS.items():
     check("抄下來了" in replies[2] and "99990000888804" not in replies[2], f"{pid}: misread echo {replies[2]}")
     check("8 個數字" in replies[3], f"{pid}: short account ask-again {replies[3]}")
     check(any(s in all_text for s in p["stalls"]), f"{pid}: uses persona stalls")
+    check(replies[1] in grandma.persona_lines(pid)["opening_react_default"], f"{pid}: first reply reacts to opening {replies[1]}")
+    nudge = grandma.grandma_reply(hist, persona_id=pid)["reply"]  # hist 最後一則是角色自己：對方還沒回話
+    check(nudge in grandma.persona_lines(pid)["nudge"] and "阿嬤" not in nudge, f"{pid}: nudge without 阿嬤 {nudge}")
     for fb in grandma.persona_lines(pid)["fallback"]:
         check("阿嬤" not in fb, f"{pid}: fallback without 阿嬤")
 

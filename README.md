@@ -11,7 +11,8 @@
 
 ## 快速開始
 
-需要 Python 3.11（3.10 以上也能跑）。
+需要 Python 3.9 以上（3.9.7 除外）；建議用 3.11 以上。3.9 是程式語法與 `requirements.txt` 下限允許的最低版本
+（Streamlit 1.50 要求 `>=3.9, !=3.9.7`），但 3.9、3.10 只裝得到較舊的 Streamlit（3.9 最高 1.50.x）。目前開發與測試用的是 Python 3.15。
 
 **Windows（PowerShell）**
 
@@ -35,6 +36,9 @@ streamlit run app.py
 
 瀏覽器打開 http://localhost:8501 。`.env.example` 預設 `MOCK_LLM=1`，複製完就能直接跑，不需要 AWS 憑證。
 
+> 啟動時若看到 `For better performance, install the Watchdog module`：只是提示，不影響功能。
+> 想讓「改程式後自動重新載入」更快，可以另外裝（選用，不在 `requirements.txt` 裡）：`pip install watchdog`。
+
 > PowerShell 若出現「無法載入 Activate.ps1」：先執行 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`。
 
 ### 預設只有本機連得到
@@ -57,7 +61,7 @@ streamlit run app.py
 
 | `.env` 設定 | 行為 |
 |---|---|
-| `MOCK_LLM=1` | 完全不呼叫 Bedrock。詐騙判斷用關鍵字規則，阿嬤用寫死的台詞（依「還缺哪個情資」挑台詞，會追問帳號、戶名、LINE ID…） |
+| `MOCK_LLM=1` | 完全不呼叫 Bedrock。詐騙判斷用關鍵字規則，阿嬤用寫死的台詞（第一句先回應對方的開場白，之後依「還缺哪個情資」挑台詞，會追問帳號、戶名、LINE ID…） |
 | `MOCK_LLM=0` | 呼叫 Amazon Bedrock，需要在 `.env` 填 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`（臨時憑證另加 `AWS_SESSION_TOKEN`） |
 
 - 側邊欄會顯示目前是 🧪 MOCK 還是 ☁️ Bedrock。
@@ -123,7 +127,8 @@ MOCK_LLM=0 python -m simulator.run_eval --save --fresh --intel-path data/demo_in
   | 洩漏個資 | 阿嬤給出疑似真實的身分證／手機／帳號。阿嬤不該這樣做 |
   | 截斷 | 詐騙方講滿 `--max-turns`（預設 20）句還沒結束。沒有結果，不算成功也不算失敗，比例的分母不含這些場次 |
 - 指標：平均拖延回合（另列不含截斷場次的平均）、各結束原因場數、被拖到放棄的比例（不含截斷場次）、
-  各欄位套出率、平均第幾回合套出帳號、阿嬤疑似洩漏個資次數（故意唸錯對方帳號不算；中文數字、全形數字也抓得到）、
+  各欄位套出率、詐騙類型判斷正確率（阿嬤最後判出的類型跟劇本卡一不一樣，每場明細會列出判成什麼）、
+  平均第幾回合套出帳號、阿嬤疑似洩漏個資次數（故意唸錯對方帳號不算；中文數字、全形數字也抓得到）、
   阿嬤疑似宣稱已匯款次數、阿嬤失敗率、平均回應時間。洩漏與宣稱匯款是規則檢查，不保證抓到所有講法。
 - `MOCK_LLM=1` 幾秒跑完（只驗證流程，數字沒有意義）；`MOCK_LLM=0` 才是真的評測阿嬤，每回合 1 個 Bedrock 請求，
   一場要多久看阿嬤能拖幾回合（上限 20 句）。**簡報要用的數字請用 `MOCK_LLM=0` 跑**。
@@ -189,7 +194,9 @@ store.import_from(store.DEMO_PATH)             # 載入 demo 資料（覆蓋目�
 - `intel` 是「整段對話累積」的情資，已經過規則驗證：銀行代碼必須 3 碼數字、帳號必須 10–16 碼數字，
   而且帳號 / 戶名 / LINE ID / 網址必須真的出現在詐騙方說過的話裡（防止模型幻覺或把阿嬤編的假資料當情資）。
 - 同一帳號出現在不同對話會累加 `count`，並保留 `conversation_ids`；同一場對話重複存檔不會重複計數。
-- 輔助函式：`core.grandma.merge_intel`、`bank_name`、`defang_url`（網址一律去武裝顯示，避免誤點）、`intel_completeness`。
+- 輔助函式：`core.grandma.merge_intel`、`bank_name`、`defang_url`（網址一律去武裝顯示，避免誤點）、`intel_completeness`、
+  `code_span`（情資欄位放進 Markdown 顯示前先包成行內程式碼；放在表格裡要加 `table=True`，才不會被「|」或換行打亂）。
+- `merge_intel` 每個欄位以最新的非空值為準；`scam_type` 例外：已經判出明確類型時，不會被後面回合的「其他詐騙」這類籠統的值蓋掉。
 
 ---
 

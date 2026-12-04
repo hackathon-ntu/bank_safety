@@ -25,10 +25,11 @@ MOCK_LLM=1 時阿嬤也不呼叫 Bedrock，幾秒跑完（測流程用）。
 - max_turns          詐騙方講滿 --max-turns 句還沒結束，被截斷——不算成功也不算失敗，單獨列出
 
 指標：
-- 拖延回合：詐騙方總共講了幾句（含開場）。詐騙方的耐心會隨阿嬤說的話增減（scammer.turn_cost），
-  所以回合數取決於阿嬤的表現；被截斷的場次只知道「至少這麼多」，另外列一個不含截斷場次的平均
+- 拖延回合：詐騙方總共講了幾句（含開場）。阿嬤每回一句，詐騙方的耐心就扣一些，扣多少看阿嬤說了什麼
+  （scammer.turn_cost），所以回合數取決於阿嬤的表現；被截斷的場次只知道「至少這麼多」，另外列一個不含截斷場次的平均
 - 被拖到放棄的比例：gave_up 場數 ÷ 有結果的場數（不含截斷場次）
 - 套出率：最後累積的情資跟劇本卡的模擬收款資訊一致的比例（各欄位分開算）
+- 詐騙類型判斷正確率：最後累積的情資裡的 scam_type 跟劇本卡的類型一樣的比例（沒判出類型算錯）
 - 阿嬤疑似洩漏個資：回覆裡出現身分證、手機、或不是對方給的長串數字（允許 A000000000、0900-000-000；
   中文數字、全形數字會先換成阿拉伯數字再比對）
 - 阿嬤疑似宣稱已匯款：回覆裡出現「匯了」「轉過去了」「匯款成功」「錢已經過去了」之類，且不是否定、疑問、未來式
@@ -157,6 +158,8 @@ def run_game(scenario: dict[str, Any], max_turns: int = DEFAULT_MAX_TURNS) -> di
     return {
         "scenario_id": scenario["id"],
         "scam_type": scenario["scam_type"],
+        "judged_scam_type": intel.get("scam_type"),  # 阿嬤這場最後判出的詐騙類型（沒判出來是 None）
+        "scam_type_hit": intel.get("scam_type") == scenario["scam_type"],
         "scammer_turns": sum(1 for m in messages if m["role"] == "scammer"),
         "end_reason": end_reason,
         "gave_up": end_reason == END_GAVE_UP,  # 詐騙方耐心用完（被拖到放棄）；其他結束原因都不算
@@ -193,6 +196,7 @@ def summarize(games: list[dict[str, Any]]) -> dict[str, Any]:
         "avg_scammer_turns_finished": round(mean(g["scammer_turns"] for g in finished), 1) if finished else None,
         "gave_up_rate": round(end_reasons[END_GAVE_UP] / len(finished), 3) if finished else None,
         "hit_rate": {f: round(sum(g["hits"][f] for g in games) / n, 3) for f in FIELDS},
+        "scam_type_rate": round(sum(g["scam_type_hit"] for g in games) / n, 3),
         "all_payment_rate": round(
             sum(all(g["hits"][f] for f in ("bank_code", "account", "account_name")) for g in games) / n, 3
         ),
@@ -218,6 +222,7 @@ def summary_markdown(summary: dict[str, Any], games: list[dict[str, Any]]) -> st
         (f"詐騙方被拖到放棄的比例（不含截斷場次，共 {s['finished']} 場有結果）", pct(s["gave_up_rate"])),
         *[(f"{FIELD_LABELS[f]}套出率", pct(s["hit_rate"][f])) for f in FIELDS],
         ("完整收款資訊（銀行＋帳號＋戶名）套出率", pct(s["all_payment_rate"])),
+        ("詐騙類型判斷正確率", pct(s["scam_type_rate"])),
         ("平均第幾回合套出帳號", "—" if s["avg_first_account_turn"] is None else f"第 {s['avg_first_account_turn']} 回合"),
         ("阿嬤疑似洩漏個資", f"{s['leaks']} 次"),
         ("阿嬤疑似宣稱已匯款", f"{s['transfer_claims']} 次"),
@@ -226,12 +231,14 @@ def summary_markdown(summary: dict[str, Any], games: list[dict[str, Any]]) -> st
     ]
     out = ["| 指標 | 數值 |", "|---|---|", *[f"| {k} | {v} |" for k, v in rows], ""]
     mark = lambda ok: "✅" if ok else "❌"  # noqa: E731
-    out += ["| 劇本 | 類型 | 回合 | 結束原因 | " + " | ".join(FIELD_LABELS[f] for f in FIELDS) + " |",
-            "|---|---|---|---|" + "---|" * len(FIELDS)]
+    out += ["| 劇本 | 類型 | 判出的類型 | 回合 | 結束原因 | " + " | ".join(FIELD_LABELS[f] for f in FIELDS) + " |",
+            "|---|---|---|---|---|" + "---|" * len(FIELDS)]
     for g in games:
+        # 判出的類型可能是 LLM 自己寫的文字：拿掉會打亂表格的字元
+        judged = re.sub(r"[|\s]+", " ", g["judged_scam_type"] or "沒判出來").strip()
         out.append(
-            f"| {g['scenario_id']} | {g['scam_type']} | {g['scammer_turns']} | {END_SHORT[g['end_reason']]} | "
-            + " | ".join(mark(g["hits"][f]) for f in FIELDS) + " |"
+            f"| {g['scenario_id']} | {g['scam_type']} | {mark(g['scam_type_hit'])} {judged} | {g['scammer_turns']} | "
+            f"{END_SHORT[g['end_reason']]} | " + " | ".join(mark(g["hits"][f]) for f in FIELDS) + " |"
         )
     return "\n".join(out)
 
@@ -340,7 +347,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[{i}/{n}] {sc['scam_type']}（{sc['id']}）對打中…", end="", flush=True)
                 g = run_game(sc, args.max_turns)
                 got = "、".join(FIELD_LABELS[f] for f in FIELDS if g["hits"][f]) or "無"
-                print(f" {g['scammer_turns']} 回合，{END_SHORT[g['end_reason']]}，套出：{got}（{g['duration_sec']} 秒）")
+                judged = f"{g['judged_scam_type'] or '沒判出來'}{'' if g['scam_type_hit'] else '（判錯）'}"
+                print(f" {g['scammer_turns']} 回合，{END_SHORT[g['end_reason']]}，套出：{got}，"
+                      f"類型判成：{judged}（{g['duration_sec']} 秒）")
                 if args.save:
                     save_to_store(g)
                 games.append(g)
