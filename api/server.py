@@ -3,6 +3,7 @@
 我們沒有雷神的程式碼，串接靠這份介面規格；`/docs` 是自動產生的互動式文件，可以直接給評審和華南業師試用。
 
     執行：.venv/bin/uvicorn api.server:app --port 8000
+    同一個伺服器也提供阿嬤的 LINE webhook：POST /line/webhook（api/line_bot.py）
     驗證：每個 /api/v1/* 請求都要帶 header  X-API-Key: <RAYTHEON_API_KEY>（預設 demo-raytheon-key）
           黑客松用 API key，正式上線改用 mTLS。
 
@@ -63,6 +64,7 @@ DESCRIPTION = """
 TAGS = [
     {"name": "雷神串接", "description": "給雷神呼叫的情資 API（需要 X-API-Key）"},
     {"name": "模擬雷神（示意）", "description": "模擬雷神（示意），非華南正式系統。透過 HTTP 呼叫上面的雷神串接 API。"},
+    {"name": "阿嬤 LINE bot", "description": "LINE 官方帳號的 webhook（靠 LINE 簽章驗證，不用 X-API-Key）。設定見 README"},
     {"name": "系統", "description": "健康檢查"},
 ]
 
@@ -470,3 +472,8 @@ def health() -> dict[str, Any]:
 from api.raytheon_mock import router as mock_router  # noqa: E402
 
 app.include_router(mock_router)
+
+# 阿嬤的 LINE webhook（民眾端，S13）
+from api.line_bot import router as line_router  # noqa: E402
+
+app.include_router(line_router)
