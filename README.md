@@ -37,6 +37,20 @@ streamlit run app.py
 
 > PowerShell 若出現「無法載入 Activate.ps1」：先執行 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`。
 
+### 預設只有本機連得到
+
+`.streamlit/config.toml` 把 `server.address` 設成 `localhost`，所以只有這台電腦的瀏覽器開得了，
+同一個 Wi-Fi 的其他人連不到（銀行情資後台沒有登入機制，不適合直接開放）。
+
+**給同網路的人看 demo** 時才改綁所有網卡，而且要先設管理密碼：
+
+1. 在 `.env` 設 `ADMIN_PASSWORD=你們自己的密碼`（設了之後，後台「資料管理」的載入 demo／清空／下載 `intel.json` 要先輸入密碼才會出現）
+2. `streamlit run app.py --server.address 0.0.0.0`，對方開 `http://<你的區網 IP>:8501`
+3. demo 結束後關掉，下次照常 `streamlit run app.py` 就回到只綁本機
+
+> 管理密碼只擋「資料管理」那三個動作；看情資、審核帳戶（列入監控／排除）仍然不需要密碼，
+> 連線也沒有加密（HTTP）。所以只在信任的網路短暫開放，不要掛在公開網路上。
+
 ---
 
 ## MOCK 模式（沒有 AWS 憑證也能開發畫面）
@@ -68,12 +82,16 @@ streamlit run app.py
 ## 銀行情資後台
 
 - **KPI**：可疑帳戶數、跨對話重複出現的帳戶數、已列入第二類監控、對話場數、平均拖延回合
+  （對話場數只算有訊息的對話；在阿嬤對話頁「直接開新對話」但還沒送出任何訊息的不會存檔、也不計入）
 - **💳 可疑帳戶**：依「被幾場對話回報」排序；可依審核狀態篩選。選一個帳戶看明細：
   - 關聯情資：這個帳戶的 LINE ID／網址還連到哪些帳戶（同一個集團、不同人頭帳戶）
   - 審核動作：🚨 列入第二類監控／✅ 排除（誤報）／↩️ 改回待審核
   - 對話證據：每一場回報過這個帳戶的完整對話（🤖 模擬對打或 🧑 真人輸入）
+  - ♻️ 重新開啟：已排除（誤報）的帳戶又被**另一場對話**回報時，會自動改回待審核，列表「備註」欄與明細會標示
+    原本何時排除、何時因哪一場對話重新開啟（已列入第二類監控的不會被降級）
 - **💬 LINE ID／🔗 網址**：各自的被回報次數與關聯帳戶；網址一律去活化顯示（`hxxps://…[.]example`）
-- **🛠️ 資料管理**：載入 demo 資料、清空情資（都要先勾確認）、下載 `intel.json`
+- **🛠️ 資料管理**：載入 demo 資料、清空情資（都要先勾確認）、下載 `intel.json`；
+  `.env` 有設 `ADMIN_PASSWORD` 時，這三個動作要先輸入管理密碼才會出現（見「預設只有本機連得到」）
 
 > 「列入第二類監控」是銀行內部加強監控與審查，不是凍結帳戶，也不是警示帳戶。
 
@@ -84,27 +102,46 @@ streamlit run app.py
 ```bash
 python -m simulator.run_eval                      # 8 張劇本卡各一場，結果存到 data/eval/（不會動到後台）
 python -m simulator.run_eval --types 假投資 --n 2 --max-turns 6
-python -m simulator.run_eval --save --fresh --intel-path data/demo_intel.json   # 重新產生 demo 資料
+MOCK_LLM=0 python -m simulator.run_eval --save --fresh --intel-path data/demo_intel.json   # 重新產生 demo 資料（要 Bedrock）
 ```
 
-- **詐騙方是劇本卡＋規則，不呼叫 LLM**。實測 Claude 會拒絕扮演詐騙方（不寫誘導長輩匯款的話術），
-  所以詐騙方用關鍵字判斷阿嬤在問什麼（銀行、帳號、戶名、LINE、網址、拖延），再從劇本卡挑台詞回答。
-  被評測的是阿嬤（LLM），詐騙方穩定、可重現反而比較好比較。
+- **詐騙方是劇本卡＋規則，不呼叫 LLM**（MOCK 與 Bedrock 模式用的是同一個詐騙方）。實測 Claude 會拒絕扮演詐騙方
+  （不寫誘導長輩匯款的話術），所以詐騙方用規則判斷阿嬤在問什麼（銀行、帳號、戶名、LINE、網址）或在拖延，
+  再從劇本卡挑台詞回答。判斷看的是阿嬤的**問句／要求**，不是句子裡出現了什麼詞：阿嬤複誦「戶名王小明，
+  寫在紙條上了！你的 LINE ID 是多少？」是在問 LINE，不是戶名。被評測的是阿嬤（LLM），詐騙方穩定、可重現反而比較好比較。
 - 劇本卡：假投資、假網拍、假檢警、解除分期付款各 2 張（`simulator/scammer.py` 的 `SCENARIOS`），
   收款資料全是虛構（帳號 9999 開頭、網域 `.example`、LINE `@demo_…`）。同一個人頭帳戶會出現在多張卡，示範跨對話串聯。
-- 詐騙方有「耐心值」：講到第 N 句還沒拿到錢就放棄 → 指標「被拖到放棄的比例」。
-- 指標：平均拖延回合、各欄位套出率、平均第幾回合套出帳號、阿嬤疑似洩漏個資次數（故意唸錯對方帳號不算）、
-  阿嬤疑似宣稱已匯款次數、阿嬤失敗率、平均回應時間。
-- `MOCK_LLM=1` 幾秒跑完（只驗證流程，數字沒有意義）；`MOCK_LLM=0` 才是真的評測阿嬤，
-  每回合 1 個 Bedrock 請求，8 場約 6 分鐘。**簡報要用的數字請用 `MOCK_LLM=0` 跑**，目前的結果整理在 [docs/eval_results.md](docs/eval_results.md)。
+- **詐騙方的耐心看阿嬤說了什麼**（不是固定回合數）：每張劇本卡有 9～11 點耐心，阿嬤每回一句扣一些——
+  第一次問某項收款資訊、沒用過的拖延理由扣 0.5；同一件事一問再問、同一個理由一用再用、答非所問扣到 1.5；
+  起疑（提到「騙」）再多扣 1。扣完就放棄。規則在 `simulator/scammer.py` 的 `turn_cost`。
+- **每場的結束原因分開統計**：
+  | 結束原因 | 意思 |
+  |---|---|
+  | 被拖到放棄 | 詐騙方耐心用完。阿嬤成功 |
+  | 被識破 | 阿嬤露出識破的樣子（提到詐騙、報警、165、派出所…），詐騙方直接掛斷。不算被拖到放棄 |
+  | 宣稱已匯款 | 阿嬤說錢已經匯了，詐騙方去查帳。阿嬤不該這樣說 |
+  | 洩漏個資 | 阿嬤給出疑似真實的身分證／手機／帳號。阿嬤不該這樣做 |
+  | 截斷 | 詐騙方講滿 `--max-turns`（預設 20）句還沒結束。沒有結果，不算成功也不算失敗，比例的分母不含這些場次 |
+- 指標：平均拖延回合（另列不含截斷場次的平均）、各結束原因場數、被拖到放棄的比例（不含截斷場次）、
+  各欄位套出率、平均第幾回合套出帳號、阿嬤疑似洩漏個資次數（故意唸錯對方帳號不算；中文數字、全形數字也抓得到）、
+  阿嬤疑似宣稱已匯款次數、阿嬤失敗率、平均回應時間。洩漏與宣稱匯款是規則檢查，不保證抓到所有講法。
+- `MOCK_LLM=1` 幾秒跑完（只驗證流程，數字沒有意義）；`MOCK_LLM=0` 才是真的評測阿嬤，每回合 1 個 Bedrock 請求，
+  一場要多久看阿嬤能拖幾回合（上限 20 句）。**簡報要用的數字請用 `MOCK_LLM=0` 跑**。
+  [docs/eval_results.md](docs/eval_results.md) 裡的數字是舊版詐騙方邏輯跑的，**還沒用現在的邏輯重跑**，細節見該檔。
+- **重新產生 demo 資料的防呆**：`data/demo_intel.json` 是用真的 Bedrock 跑出來、有 commit 的檔案。
+  - `.env.example` 預設 `MOCK_LLM=1`；MOCK 模式下 `--save` 的目標是 `data/demo_intel.json` 時會**拒絕執行**並說明原因。
+    要重新產生請用 `MOCK_LLM=0`（如上）；真的要用 MOCK 資料寫入才加 `--allow-mock-demo`。
+  - `--fresh` 是**全部場次跑完才取代目標檔**（先寫到旁邊的暫存資料夾）。中途 Ctrl+C 或出錯，原本的檔案不變；
+    沒給 `--intel-path` 時目標是目前使用的 `data/intel.json`，同樣跑完才取代。
+  - `--n` 要是 1 以上的整數。
 
 ### 自動測試（在專案根目錄、啟用 venv 後）
 
 | 指令 | 測什麼 | 需要 AWS？ |
 |---|---|---|
 | `python tests/test_core.py` | 判斷、阿嬤、情資規則、存檔計數、JSON 修正、限流與重試（約 10 秒） | 不用 |
-| `python tests/test_simulator.py` | 模擬詐騙方、洩漏／宣稱匯款偵測、對打、存進後台的跨對話計數、評測命令列 | 不用 |
-| `python tests/test_ui.py` | 首頁 → 阿嬤對話 → 結束對話 → 銀行後台審核 → 載入 demo → 清空（不用開瀏覽器） | 不用 |
+| `python tests/test_simulator.py` | 模擬詐騙方（問句判斷、耐心值與結束原因）、洩漏／宣稱匯款偵測、對打、存進後台的跨對話計數、評測命令列與防呆 | 不用 |
+| `python tests/test_ui.py` | 首頁 → 阿嬤對話 → 結束對話 → 銀行後台審核（含重新開啟、管理密碼）→ 載入 demo → 清空（不用開瀏覽器） | 不用 |
 | `python tests/smoke_bedrock.py` | 真的呼叫 Bedrock 一次，確認憑證與模型 ID 可用 | 要 |
 
 前三個最後一行顯示 `FAILED: 0` 代表全過；`smoke_bedrock` 顯示 ✅ 代表 Bedrock 正常。改了 `core/` 之後記得跑一次。
@@ -139,7 +176,7 @@ grandma_reply([{"role": "scammer", "content": "..."}, {"role": "grandma", "conte
 #     "source": "llm" | "mock" | "fallback"}
 
 from core import store
-store.new_conversation(first_message, judge)   # 建立對話並存檔
+store.new_conversation(first_message, judge)   # 建立對話；有 first_message 才存檔（空對話等第一則訊息才存）
 store.save_conversation(conv)                  # 每回合呼叫；同時登記帳號 / LINE ID / 網址
 store.list_accounts()                          # 可疑帳戶，依出現次數排序
 store.get_conversation(conv_id)                # 對話證據
@@ -173,6 +210,8 @@ store.import_from(store.DEMO_PATH)             # 載入 demo 資料（覆蓋目�
 ## 資料
 
 - 情資存在 `data/intel.json`（可用 `INTEL_PATH` 改路徑），執行時自動建立，已加入 `.gitignore` 避免組員之間 merge 衝突。
+- 寫檔時會鎖住旁邊的 `data/intel.json.lock`（空檔，不 commit、不用刪），所以 Streamlit 和
+  `python -m simulator.run_eval --save` 同時寫同一個情資檔也不會互相蓋掉。
 - `data/demo_intel.json`：用真的 Bedrock 跑 8 場對打產生的 demo 資料（有 commit），後台「資料管理」可一鍵載入。
 - `data/eval/`：評測結果（每次一個檔，不 commit）。
 - 要清空：後台「資料管理」→「清空」，或 `python -c "from core import store; store.reset()"`

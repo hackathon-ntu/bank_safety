@@ -32,6 +32,28 @@ for s in samples:
     else:
         check(r["is_scam"] is True and r["scam_type"] == s["label"], f"scam type {s['label']}")
 check(judge.judge_message("")["risk"] == 0, "empty input")
+# 關鍵字規則（MOCK 與 Bedrock 失敗時的備援）：正常通知不誤報、明確要求匯款不漏報
+for text, expect_scam, expect_type in [
+    ("老師提醒家長今天內繳交校外教學費用，報名連結 http://school.example/form", False, "非詐騙"),
+    ("您的帳戶於12/03轉帳成功，如非本人操作請立即撥打客服", False, "非詐騙"),
+    ("我是你兒子的同事，他出車禍了，醫院說要先匯三萬保證金到這個帳號", True, "假冒親友"),
+    ("您的驗證碼為 123456，請勿提供給他人", False, "非詐騙"),
+    ("薪資已存入您的帳戶", False, "非詐騙"),
+    ("寶貝我好想你，我的包裹被海關扣住，幫我先付手續費好嗎", True, "假交友"),
+    # 模擬詐騙方的開場白（原本就判為詐騙的不能退步）
+    ("阿嬤您好～我是林老師的助理小雅🌹 老師這週免費帶飆股，上週學員平均獲利 30%，要不要一起賺？", True, "假投資"),
+    ("阿嬤您好，我是銀行的專員，剛剛購物網站通知我們您的帳戶會被重複扣款，我來協助您解除。", True, "解除分期付款"),
+]:
+    r = judge.rule_based_judge(text)
+    check(r["is_scam"] is expect_scam and r["scam_type"] == expect_type, f"rule judge {text[:16]}… -> {r['scam_type']} {r['risk']}")
+# 英文關鍵字要整詞：online / deadline 不算 line，treatment 不算 atm
+r = judge.rule_based_judge("Please check the online deadline for your treatment")
+check(r["risk"] == 0 and "line" not in r["reason"] and "atm" not in r["reason"], f"english substrings not matched {r}")
+r = judge.rule_based_judge("Go to the ATM now and add my LINE")
+check("atm" in r["reason"] and "line" in r["reason"], f"english whole words still matched (case-insensitive) {r['reason']}")
+check(judge.keyword_hit("line", "加我line：abc") and not judge.keyword_hit("line", "deadline")
+      and judge.keyword_hit("usdt", "買usdt套利"), "keyword_hit whole word for ascii keywords")
+check(grandma.extract_intel_by_rules(["online deadline treatment"])["tactics"] == [], "tactics ignore english substrings")
 
 # ---- 2. normalizers / validation ----
 check(grandma.normalize_account("9999-0000-1234-56") == "99990000123456", "normalize account dashes")
@@ -63,6 +85,22 @@ v = grandma.validate_intel({"account": "11112222333344", "account_name": "阿嬤
 check(v["account"] is None and v["account_name"] is None and v["line_id"] is None and v["url"] is None,
       f"hallucinated intel rejected {v}")
 check(grandma.validate_intel("not a dict", txt) == grandma.empty_intel(), "non-dict intel")
+# LLM 填的帳號 / LINE ID 必須是原文裡完整的一段，只對到片段不算
+txt2 = "LINE 加 @demo_invest01，匯到 822-99990000111111，或是 9999 0000 2222 22。客服專線 02-2345-6789，訂單編號 20261204123456"
+for raw, expect in [
+    ({"line_id": "demo", "account": "9999000011"}, {"line_id": None, "account": None}),
+    ({"line_id": "invest01", "account": "0000111111"}, {"line_id": None, "account": None}),
+    ({"line_id": "@demo_invest01", "account": "99990000111111"}, {"line_id": "@demo_invest01", "account": "99990000111111"}),
+    ({"line_id": "demo_invest01", "account": "822-99990000111111"}, {"line_id": "demo_invest01", "account": None}),  # 超過 16 碼
+    ({"account": "9999-0000-2222-22"}, {"account": "99990000222222"}),
+    ({"account": "0223456789"}, {"account": None}),       # 電話
+    ({"account": "20261204123456"}, {"account": None}),   # 訂單編號
+    ({"line_id": "Pay"}, {"line_id": None}),
+]:
+    v = grandma.validate_intel(raw, txt2)
+    check(all(v[k] == e for k, e in expect.items()), f"validate whole token {raw} -> { {k: v[k] for k in expect} }")
+check(grandma.validate_intel({"line_id": "demo_wang88"}, "加我 LINE：demo_wang88。")["line_id"] == "demo_wang88",
+      "line id followed by sentence punctuation still valid")
 
 # ---- 3. rule extraction ----
 cases = [
@@ -85,6 +123,47 @@ cases = [
     (["請匯到822-16416556，戶名王曉明"], {"bank_code": None, "account": None, "account_name": "王曉明"}),
     (["請匯到 822 1234 5678 9012"], {"bank_code": "822", "account": "123456789012"}),
     (["中信 帳號 99990000111111", "改匯台新 帳號 99990000222222"], {"bank_code": "812", "account": "99990000222222"}),
+    # 電話、訂單編號、金額不是帳號
+    (["客服專線 02-2345-6789"], {"account": None, "bank_code": None}),
+    (["我是地檢署，有問題請回撥 02-2345-6789"], {"account": None}),
+    (["免付費電話 0800-123-456 或 +886-2-2345-6789"], {"account": None}),
+    (["電話0223456789"], {"account": None}),
+    (["訂單編號 20261204123456"], {"account": None}),
+    (["案件編號：1234567890123"], {"account": None}),
+    (["匯款金額 1500000000 元"], {"account": None}),
+    (["NT$1500000000"], {"account": None}),
+    # …但同一則訊息裡真的帳號照樣要抽到
+    (["有問題撥客服 02-2345-6789，款項匯到 700-99990000333333"], {"bank_code": "700", "account": "99990000333333"}),
+    (["訂單有問題，請匯到帳號 99990000111111"], {"account": "99990000111111"}),
+    (["先儲值 $50000 到 99990000111111"], {"account": "99990000111111"}),
+    (["監管帳戶編號 99990000111111"], {"account": "99990000111111"}),
+    (["99990000111111"], {"account": "99990000111111"}),
+    (["請匯 9999 0000 1111 11 萬一抄錯要講"], {"account": "99990000111111"}),
+    # 模擬詐騙方（simulator）給帳號的各種講法
+    (["匯到 822-99990000111111，今天內一定要完成喔！"], {"bank_code": "822", "account": "99990000111111"}),
+    (["帳號是 99990000111111，中國信託，代碼 822，阿嬤抄好。"], {"bank_code": "822", "account": "99990000111111"}),
+    (["不對啦！是 822-99990000111111，阿嬤妳看清楚一點。"], {"bank_code": "822", "account": "99990000111111"}),
+    (["差一個數字啦，是 99990000111111，妳再對一次。"], {"account": "99990000111111"}),
+    (["是中華郵政，銀行代碼 700。"], {"bank_code": "700"}),
+    (["戶名寫 王小明，不要寫錯喔。"], {"account_name": "王小明"}),
+    (["LINE 加 @demo_safe03，我在那邊一步一步教妳。"], {"line_id": "@demo_safe03"}),
+    # 括號裡的 3 碼數字要有銀行語境才算代碼
+    (["請在(100)分鐘內完成"], {"bank_code": None}),
+    (["驗證代碼 123"], {"bank_code": None}),
+    (["中國信託(822) 帳號 99990000111111"], {"bank_code": "822", "account": "99990000111111"}),
+    (["(822)99990000111111"], {"bank_code": "822", "account": "99990000111111"}),
+    (["台新銀行（812）戶名陳大文"], {"bank_code": "812", "account_name": "陳大文"}),
+    # LINE ID 要有明確語境；產品名稱、「信賴」不算
+    (["用LINE Pay付款"], {"line_id": None}),
+    (["請加入LINE Pay"], {"line_id": None}),
+    (["我信賴 abc123"], {"line_id": None}),
+    (["line abc123"], {"line_id": None}),
+    (["今天內加老師 LINE：@demo_stock888 就能領明牌"], {"line_id": "@demo_stock888"}),
+    (["LINE搜尋 qq777."], {"line_id": "qq777"}),
+    (["我的賴是 wang_88"], {"line_id": "wang_88"}),
+    # 英文戶名可以有空白
+    (["戶名：Wang Xiao Ming"], {"account_name": "Wang Xiao Ming"}),
+    (["戶名 Wang Xiao Ming，帳號 99990000111111"], {"account_name": "Wang Xiao Ming", "account": "99990000111111"}),
 ]
 for msgs, expect in cases:
     got = grandma.extract_intel_by_rules(msgs)
@@ -92,7 +171,8 @@ for msgs, expect in cases:
     check(ok, f"rules {msgs} -> { {k: got[k] for k in expect} }")
 
 for msg, expect in [("請匯到822-16416556", "16416556"), ("帳號 1234567", "1234567"),
-                    ("匯 300000 元", None), ("電話 0912345678", None), ("請匯到822-1161651654", None)]:
+                    ("匯 300000 元", None), ("電話 0912345678", None), ("請匯到822-1161651654", None),
+                    ("帳號有問題請撥打客服專線 02-2345-678", None)]:
     got = grandma.find_bad_account(msg)
     check(got == expect, f"find_bad_account {msg!r} -> {got}")
 
@@ -107,6 +187,9 @@ check("8 個數字" in r_bad["reply"] and r_bad["intel"]["account"] == "11616516
 h += [{"role": "grandma", "content": r_bad["reply"]}, {"role": "scammer", "content": "好啦你快點"}]
 r_ask = grandma.grandma_reply(h)
 check("網址" not in r_ask["reply"] or "點了都沒反應" not in r_ask["reply"], f"no reply about a URL never sent: {r_ask['reply']}")
+# 走完整流程：詐騙方只給回撥電話時，情資裡不能出現帳號
+r_phone = grandma.grandma_reply([{"role": "scammer", "content": "我是地檢署，有問題請回撥 02-2345-6789"}])
+check(r_phone["intel"]["account"] is None and "抄下來了" not in r_phone["reply"], f"phone number is not an account: {r_phone}")
 
 # ---- 4. grandma mock multi-turn ----
 hist = [{"role": "scammer", "content": samples[0]["text"]}]
@@ -150,6 +233,100 @@ except ValueError:
     check(True, "bad status rejected")
 leftovers = [f for f in os.listdir(tmpdir) if ".tmp" in f]
 check(not leftovers, f"no tmp files left {leftovers}")
+
+# ---- 5b. store：空對話不存檔、不計入 ----
+store.reset()
+e1, e2, e3 = store.new_conversation(), store.new_conversation(first_message="   "), store.new_conversation()
+store.save_conversation(e1)  # 還是沒有訊息 → 略過
+on_disk = json.load(open(os.environ["INTEL_PATH"], encoding="utf-8"))
+check(store.list_conversations() == [] and on_disk["conversations"] == {}, "empty conversations are not persisted")
+check(store.get_conversation(e1["id"]) is None, "empty conversation not retrievable")
+e1["messages"].append({"role": "scammer", "content": "你好", "ts": "2026-01-01T00:00:00"})
+store.save_conversation(e1)
+check([c["id"] for c in store.list_conversations()] == [e1["id"]], "persisted once it has a first message")
+full = store.new_conversation("首頁帶進來的詐騙訊息")
+check(len(store.list_conversations()) == 2 and store.get_conversation(full["id"]) is not None,
+      "conversation created with first_message is persisted immediately")
+# 舊版檔案裡已經存在的空對話：讀取時略過，下次寫檔時自然消失
+legacy = json.load(open(os.environ["INTEL_PATH"], encoding="utf-8"))
+legacy["conversations"]["conv-old-empty"] = {"id": "conv-old-empty", "created_at": "2026-01-01T00:00:00",
+                                             "updated_at": "2026-01-01T00:00:00", "status": store.CONV_ACTIVE,
+                                             "origin": store.ORIGIN_MANUAL, "judge": None, "messages": [],
+                                             "intel": grandma.empty_intel()}
+json.dump(legacy, open(os.environ["INTEL_PATH"], "w", encoding="utf-8"), ensure_ascii=False)
+check(len(store.list_conversations()) == 2 and "conv-old-empty" not in store.load()["conversations"]
+      and store.get_conversation("conv-old-empty") is None, "legacy empty conversation ignored on read")
+store.save_conversation(full)
+on_disk = json.load(open(os.environ["INTEL_PATH"], encoding="utf-8"))
+check("conv-old-empty" not in on_disk["conversations"] and len(on_disk["conversations"]) == 2,
+      "legacy empty conversation pruned on next write")
+
+# ---- 5c. store：已排除的帳戶被另一場對話再次回報 → 回到待審核 ----
+store.reset()
+ACC = "99990000777777"
+ra = store.new_conversation("匯到 822-99990000777777")
+ra["intel"] = {"account": ACC, "bank_code": "822"}
+store.save_conversation(ra)
+check("reopened_at" not in store.list_accounts()[0], "fresh account has no reopen marker")
+store.set_account_status(ACC, store.STATUS_DISMISSED)
+dismissed_at = store.list_accounts()[0]["status_updated_at"]
+store.save_conversation(ra)  # 同一場對話重複存檔：不觸發
+a = store.list_accounts()[0]
+check(a["status"] == store.STATUS_DISMISSED and a["count"] == 1 and "reopened_at" not in a,
+      "same conversation re-saving does not reopen a dismissed account")
+rb = store.new_conversation("又是這個帳號 822-99990000777777")
+rb["intel"] = {"account": ACC, "bank_code": "822"}
+store.save_conversation(rb)
+a = store.list_accounts()[0]
+check(a["status"] == store.STATUS_PENDING and a["count"] == 2, f"dismissed account reopened by another conversation {a['status']}")
+check(a.get("reopened_at") and a.get("reopened_by") == rb["id"] and a.get("dismissed_at") == dismissed_at
+      and a["status_updated_at"] == a["reopened_at"], f"reopen record kept {a}")
+store.save_conversation(rb)
+check(store.list_accounts()[0]["reopened_by"] == rb["id"] and store.list_accounts()[0]["count"] == 2, "re-saving keeps reopen record")
+# 已列入第二類監控的不降級
+store.set_account_status(ACC, store.STATUS_MONITORED)
+rc = store.new_conversation("第三次 822-99990000777777")
+rc["intel"] = {"account": ACC}
+store.save_conversation(rc)
+a = store.list_accounts()[0]
+check(a["status"] == store.STATUS_MONITORED and a["count"] == 3 and a["reopened_by"] == rb["id"],
+      f"monitored account is not downgraded by a new report {a['status']}")
+# 待審核的帳戶被再次回報：狀態不變、不會多出重新開啟紀錄
+store.reset()
+rd = store.new_conversation("x"); rd["intel"] = {"account": ACC}; store.save_conversation(rd)
+re_ = store.new_conversation("y"); re_["intel"] = {"account": ACC}; store.save_conversation(re_)
+a = store.list_accounts()[0]
+check(a["status"] == store.STATUS_PENDING and a["count"] == 2 and "reopened_at" not in a, "pending account: no reopen marker")
+
+# ---- 5d. store：多個行程同時寫同一個檔，不能遺失更新 ----
+import subprocess
+store.reset()
+N_PROC, N_EACH = 4, 12
+worker = (
+    "import sys; sys.path.insert(0, sys.argv[1]); w = int(sys.argv[2]); n = int(sys.argv[3])\n"
+    "from core import store\n"
+    "for i in range(n):\n"
+    "    c = store.new_conversation(f'worker {w} msg {i}')\n"
+    "    c['intel'] = {'account': f'9999{w:02d}{i:04d}0000', 'line_id': '@demo_shared'}\n"
+    "    store.save_conversation(c)\n"
+)
+env = {**os.environ, "MOCK_LLM": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+procs = [subprocess.Popen([sys.executable, "-c", worker, ROOT, str(w), str(N_EACH)], env=env) for w in range(N_PROC)]
+codes = [p.wait(timeout=120) for p in procs]
+check(codes == [0] * N_PROC, f"concurrent writer processes exit cleanly {codes}")
+total = N_PROC * N_EACH
+n_conv, n_acc = len(store.list_conversations()), len(store.list_accounts())
+check(n_conv == total and n_acc == total, f"no lost updates across {N_PROC} processes: {n_conv} convs / {n_acc} accounts (expect {total})")
+shared_line = store.list_line_ids()[0]
+check(shared_line["count"] == total and len(shared_line["conversation_ids"]) == total,
+      f"shared LINE ID counted once per conversation under contention ({shared_line['count']})")
+check(os.path.exists(str(store.lock_path())) and store.lock_path().name == "intel.json.lock", "lock file sits next to intel.json")
+leftovers = [f for f in os.listdir(tmpdir) if ".tmp" in f]
+check(not leftovers, f"no tmp files left after concurrent writes {leftovers}")
+# 同一個行程內巢狀拿鎖不會卡住自己
+with store._write_lock():
+    store.set_account_status(store.list_accounts()[0]["account"], store.STATUS_MONITORED)
+check(sum(a["status"] == store.STATUS_MONITORED for a in store.list_accounts()) == 1, "nested lock is re-entrant")
 
 # ---- 6. JSON repair & fallback (patch converse) ----
 os.environ["MOCK_LLM"] = "0"
