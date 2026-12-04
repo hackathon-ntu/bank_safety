@@ -6,3 +6,34 @@
 # 要讓同網路的人看 demo：streamlit run app.py --server.address 0.0.0.0
 # 並且先在 .env 設 ADMIN_PASSWORD（見 README「給同網路的人看 demo」）。
 address = "localhost"
+
+# ---- 視覺主題：銀行內部反詐卷宗（墨藍＋印章紅），一律淺色，不跟著系統變暗色 ----
+# 設計說明見 ui/theme.py 開頭
+[theme]
+base = "light"
+primaryColor = "#14213D"
+backgroundColor = "#F4F6F8"
+secondaryBackgroundColor = "#E7EBF0"
+textColor = "#14213D"
+linkColor = "#1F4E8C"
+borderColor = "#C9D1DB"
+dataframeBorderColor = "#D7DDE4"
+dataframeHeaderBackgroundColor = "#E7EBF0"
+redColor = "#B3261E"
+orangeColor = "#B7791F"
+yellowColor = "#B7791F"
+greenColor = "#2F7D5B"
+blueColor = "#1F4E8C"
+baseRadius = "0.25rem"
+buttonRadius = "0.25rem"
+showWidgetBorder = true
+font = "Noto Sans TC:https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&display=swap"
+headingFont = "Noto Serif TC:https://fonts.googleapis.com/css2?family=Noto+Serif+TC:wght@600;700&display=swap"
+headingFontWeights = [700, 700, 600, 600, 600, 600]
+metricValueFontWeight = 600
+
+[theme.sidebar]
+backgroundColor = "#14213D"
+secondaryBackgroundColor = "#1E2D4F"
+textColor = "#E9EDF3"
+borderColor = "#2C3D63"
