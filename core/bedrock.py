@@ -1,8 +1,9 @@
 """Amazon Bedrock 呼叫層：全域限流、ThrottlingException 重試、MOCK 開關、JSON 容錯。
 
-其他模組只需要用兩個函式：
+其他模組只需要用這幾個函式：
     converse(system, messages, mock_text=...)       -> str   回傳模型的文字輸出
     converse_json(system, messages, mock_text=...)  -> dict  回傳解析好的 JSON 物件
+    converse_image(system, prompt, image_bytes, image_format, mock_text=...) -> str  圖片＋文字（多模態）
 
 messages 用簡化格式：[{"role": "user" | "assistant", "content": "文字"}]
 
@@ -150,6 +151,16 @@ def converse(
             raise LLMError("MOCK 模式下呼叫端必須提供 mock_text")
         return mock_text
 
+    return _send({
+        "modelId": model_id(),
+        "system": [{"text": system}],
+        "messages": _to_bedrock_messages(messages),
+        "inferenceConfig": {"maxTokens": max_tokens},
+    })
+
+
+def _send(kwargs: dict[str, Any]) -> str:
+    """送出一次 Converse 請求（含限流、ThrottlingException 重試、effort 參數自動停用），回傳模型文字。"""
     global _effort_supported
     from botocore.exceptions import BotoCoreError, ClientError
 
@@ -157,12 +168,6 @@ def converse(
         client = _get_client()
     except BotoCoreError as e:  # 例如 AWS_PROFILE 設錯
         raise LLMError(f"無法建立 Bedrock client：{type(e).__name__}：{e}") from e
-    kwargs: dict[str, Any] = {
-        "modelId": model_id(),
-        "system": [{"text": system}],
-        "messages": _to_bedrock_messages(messages),
-        "inferenceConfig": {"maxTokens": max_tokens},
-    }
     effort = os.getenv("BEDROCK_EFFORT", "").strip().lower()
     if effort and _effort_supported:
         kwargs["additionalModelRequestFields"] = {"output_config": {"effort": effort}}
@@ -190,6 +195,46 @@ def converse(
             raise LLMError(f"Bedrock 呼叫失敗：{code or type(e).__name__}：{e}") from e
         except BotoCoreError as e:  # 網路錯誤、找不到憑證…
             raise LLMError(f"Bedrock 連線失敗：{type(e).__name__}：{e}") from e
+
+
+# Converse API 接受的圖片格式（jpg 要寫成 jpeg）
+IMAGE_FORMATS = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg", "gif": "gif", "webp": "webp"}
+MAX_IMAGE_BYTES = 3_750_000  # Bedrock Converse 單張圖片上限約 3.75 MB
+
+
+def converse_image(
+    system: str,
+    prompt: str,
+    image_bytes: bytes,
+    image_format: str,
+    *,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    mock_text: str | None = None,
+) -> str:
+    """把一張圖片＋一段文字指示送給多模態模型（例如讀出對話截圖裡的文字），回傳模型文字。失敗丟 LLMError。
+
+    與 converse() 共用 client、限流器與重試邏輯。
+    """
+    if is_mock():
+        if mock_text is None:
+            raise LLMError("MOCK 模式下呼叫端必須提供 mock_text")
+        return mock_text
+    fmt = IMAGE_FORMATS.get((image_format or "").strip().lower().lstrip("."))
+    if not fmt:
+        raise LLMError(f"不支援的圖片格式：{image_format!r}（支援 png、jpg、gif、webp）")
+    if not image_bytes:
+        raise LLMError("圖片是空的")
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        raise LLMError(f"圖片太大（{len(image_bytes) // 1024} KB），請縮小到 3.7 MB 以下")
+    return _send({
+        "modelId": model_id(),
+        "system": [{"text": system}],
+        "messages": [{"role": "user", "content": [
+            {"image": {"format": fmt, "source": {"bytes": bytes(image_bytes)}}},
+            {"text": prompt},
+        ]}],
+        "inferenceConfig": {"maxTokens": max_tokens},
+    })
 
 
 # ---------------------------------------------------------------------------

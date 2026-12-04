@@ -222,3 +222,27 @@ store.import_from(store.DEMO_PATH)             # 載入 demo 資料（覆蓋目�
 - `data/demo_intel.json`：用真的 Bedrock 跑 8 場對打產生的 demo 資料（有 commit），後台「資料管理」可一鍵載入。
 - `data/eval/`：評測結果（每次一個檔，不 commit）。
 - 要清空：後台「資料管理」→「清空」，或 `python -c "from core import store; store.reset()"`
+
+---
+
+## MVP（`feat/p0` 分支）：阿嬤、臥底阿嬤、雷神串接
+
+完整規格見 [docs/spec.md](docs/spec.md)。要跑完整 demo 需要開兩個程式：
+
+```bash
+streamlit run app.py                                   # 介面（http://localhost:8501）
+.venv/bin/uvicorn api.server:app --port 8000           # 雷神串接 API ＋模擬雷神（http://localhost:8000/docs）
+```
+
+| 頁面／服務 | 給誰 | 做什麼 |
+|---|---|---|
+| 首頁「專員操作台」 | 反詐專員 | 登錄詐騙線索、選誘餌帳號、派臥底阿嬤 |
+| 阿嬤對話（臥底阿嬤） | 反詐專員 | LINE 風格對話；一鍵複製回覆貼到誘餌帳號；即時情資含電話 |
+| 阿嬤 民眾LINE | 民眾（模擬 LINE 視窗） | 傳文字、截圖、LINE 聊天記錄檔給阿嬤，阿嬤判斷是不是詐騙；詐騙方資訊存成民眾回報 |
+| 銀行情資後台 | 審核員、分析師 | 依風險分數排序、電話、民眾回報、新型手法卡、雷神串接紀錄 |
+| 網銀轉帳示意 | 示意雷神端 | 轉帳前問模擬雷神 → 攔阻／提醒／放行 |
+| `api/server.py` | 雷神 | 帳戶風險查詢、增量 feed、批次匯出、設控結果回饋（需 `X-API-Key`，預設 `demo-raytheon-key`） |
+
+- 截圖判斷與新型手法分析需要 Bedrock（`MOCK_LLM=0`）。
+- 風險評分預設把模擬對打也算進去（demo 資料全是模擬的）；`RISK_INCLUDE_SIMULATOR=0` 可排除。
+- 新增測試：`tests/test_risk.py`、`tests/test_api.py`、`tests/test_citizen.py`、`tests/test_patterns.py`（都不需要 AWS）。

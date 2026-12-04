@@ -35,22 +35,22 @@ check(not at.exception, f"home loads {at.exception}")
 check(at.sidebar.warning and "MOCK" in at.sidebar.warning[0].value, "mock badge shown")
 btn(at, "假投資").click().run()
 check("飆股" in at.text_area(key="msg_input").value, "sample fills text area")
-btn(at, "🔍 AI 判斷").click().run()
+btn(at, "AI 判斷").click().run()
 check(not at.exception, f"judge ok {at.exception}")
 check(any("假投資" in e.value for e in at.error), f"scam verdict shown {[e.value for e in at.error]}")
 check(any(m.value.startswith("95") for m in at.metric), f"risk metric {[m.value for m in at.metric]}")
 
 # 非詐騙訊息
 btn(at, "正常訊息").click().run()
-btn(at, "🔍 AI 判斷").click().run()
+btn(at, "AI 判斷").click().run()
 check(any("不像詐騙" in s.value for s in at.success), "non-scam verdict shown")
 labels = [b.label for b in at.button]
-check("我還是覺得可疑，交給阿嬤處理" in labels, "secondary hand-off button for non-scam")
+check("仍要派臥底角色接手" in labels, "secondary hand-off button for non-scam")
 
 # 回到詐騙訊息並交給阿嬤
 btn(at, "假投資").click().run()
-btn(at, "🔍 AI 判斷").click().run()
-btn(at, "👵 交給阿嬤處理").click().run()
+btn(at, "AI 判斷").click().run()
+btn(at, "派臥底角色接手").click().run()
 check(not at.exception, f"hand-off ok {at.exception}")
 conv = at.session_state["conv"]
 print("  after hand-off, titles:", [t.value for t in at.title], "messages:", len(conv["messages"]))
@@ -92,7 +92,7 @@ accs = store.list_accounts()
 check(accs and accs[0]["account"] == "99990000123456" and conv["id"] in accs[0]["conversation_ids"], "account persisted to intel.json")
 
 # 結束對話
-btn(pg, "📤 結束對話，送交銀行情資後台").click().run()
+btn(pg, "結束對話，送交情資後台").click().run()
 check(pg.session_state["conv"]["status"] == store.CONV_CLOSED and store.get_conversation(conv["id"])["status"] == store.CONV_CLOSED, "close conversation persisted")
 check(len(pg.text_area) == 0, "input form hidden after close")
 
@@ -129,23 +129,23 @@ check(any("警示帳戶" in c.value for c in bk.caption), "disclaimer: not 警�
 check(bk.selectbox(key="selected_account").value == "99990000123456", "account selectable")
 page_md = " ".join(md.value for md in bk.markdown)
 check("https://pay.fake.example" not in page_md and "hxxps://pay[.]fake[.]example/a" in page_md, "backend defangs URL")
-check("📌" in page_md, "evidence highlights message with the account")
+check("提及此帳號" in page_md, "evidence highlights message with the account")
 
 # 審核：列入第二類監控 → 改回待審核
-btn(bk, "🚨 列入第二類監控").click().run()
+btn(bk, "列入第二類監控").click().run()
 check(not bk.exception and store.list_accounts()[0]["status"] == store.STATUS_MONITORED, "set monitored")
 check(any("已列入第二類監控" in s.value for s in bk.success), "flash message after status change")
 check({m.label: m.value for m in bk.metric}.get("已列入第二類監控") == "1", "KPI monitored = 1")
 labels = [b.label for b in bk.button]
-check("🚨 列入第二類監控" not in labels and "↩️ 改回待審核" in labels, f"buttons follow status {labels}")
-btn(bk, "↩️ 改回待審核").click().run()
+check("列入第二類監控" not in labels and "改回待審核" in labels, f"buttons follow status {labels}")
+btn(bk, "改回待審核").click().run()
 check(store.list_accounts()[0]["status"] == store.STATUS_PENDING, "back to pending")
 
 # 排除（誤報）之後又被另一場對話回報 → 自動回到待審核，列表與明細看得出來
-btn(bk, "✅ 排除（誤報）").click().run()
+btn(bk, "排除（誤報）").click().run()
 check(store.list_accounts()[0]["status"] == store.STATUS_DISMISSED
       and {m.label: m.value for m in bk.metric}.get("可疑帳戶") == "0", "dismissed account leaves the KPI")
-check("♻️" not in " ".join(md.value for md in bk.markdown), "no reopen marker before re-report")
+check("重新開啟" not in " ".join(md.value for md in bk.markdown), "no reopen marker before re-report")
 again_conv = store.new_conversation("一樣匯到 822-99990000123456")
 again_conv["intel"] = {"account": "99990000123456", "bank_code": "822"}
 store.save_conversation(again_conv)
@@ -158,7 +158,7 @@ df = bk.dataframe[0].value
 check("備註" in df.columns and "重新開啟" in str(df["備註"].iloc[0]) and "待審核" in str(df["狀態"].iloc[0]),
       f"account list shows reopen note {df[['狀態', '備註']].values.tolist()}")
 page_md = " ".join(md.value for md in bk.markdown)
-check("♻️ 重新開啟" in page_md and again_conv["id"] in page_md, "account detail shows when/why it was reopened")
+check("重新開啟" in page_md and again_conv["id"] in page_md, "account detail shows when/why it was reopened")
 
 # 狀態篩選：已排除 → 沒有帳戶
 bk.radio(key="status_filter").set_value(store.STATUS_DISMISSED).run()
@@ -189,7 +189,7 @@ btn(lk, "解鎖").click().run()
 check(not lk.exception and ADMIN_ACTIONS <= {b.label for b in lk.button}
       and len(lk.get("download_button")) == 1 and len(lk.text_input) == 0, "correct password unlocks data management")
 check(len(store.list_conversations()) == n_before, "unlocking does not touch the data")
-btn(lk, "🔒 重新上鎖").click().run()
+btn(lk, "重新上鎖").click().run()
 check(not (ADMIN_ACTIONS & {b.label for b in lk.button}) and len(lk.text_input) == 1, "re-lock hides actions again")
 other = AppTest.from_file(BACKEND, default_timeout=30)  # 另一個瀏覽器 session 不會因為別人解鎖而解鎖
 other.run()
@@ -242,12 +242,14 @@ pp = AppTest.from_file(os.path.join(root, "pages/1_阿嬤對話.py"), default_ti
 pp.session_state["conv"] = pc
 pp.run()
 table = next(md.value for md in pp.markdown if md.value.startswith("| 欄位 | 內容 |"))
-check(not pp.exception and table_ok(table, 6), f"grandma page: intel table survives | and newline:\n{table}")
+# 臥底對話頁的情資表：銀行代碼、帳號、戶名、LINE ID、電話、網址、話術類型
+check(not pp.exception and table_ok(table, 7), f"grandma page: intel table survives | and newline:\n{table}")
 check("`王\\|小'明 有限\\|公司`" in table and "`假\\|冒 客服`" in table, "grandma page: values escaped, not dropped")
 bp = AppTest.from_file(BACKEND, default_timeout=30)
 bp.run()
 table = next(md.value for md in bp.markdown if md.value.startswith("| 欄位 | 內容 |"))
-check(not bp.exception and table_ok(table, 7), f"backend: account detail table survives | and newline:\n{table}")
+# 後台帳戶明細：銀行、帳號、風險、戶名、詐騙類型、話術手法、電話、民眾回報、雷神、首次／最後出現、審核狀態
+check(not bp.exception and table_ok(table, 11), f"backend: account detail table survives | and newline:\n{table}")
 check("`王\\|小'明 有限\\|公司`" in table and "`假\\|冒 客服`" in table, "backend: values escaped, not dropped")
 store.reset()
 
