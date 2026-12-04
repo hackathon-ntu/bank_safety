@@ -5,7 +5,7 @@
 （含排除後再次被回報重新開啟、管理密碼）→ 載入 demo → 清空。
 最後一行 FAILED: 0 代表全部通過。測試資料寫在暫存資料夾，不會動到 data/intel.json。
 """
-import os, sys, json, tempfile
+import os, re, sys, json, tempfile
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -83,9 +83,8 @@ check("中國信託" in table and "hxxps://pay[.]fake[.]example/a" in table, "pa
 chat_md = " ".join(md.value for md in pg.markdown)
 check("https://pay.fake.example" not in chat_md, "no clickable raw URL anywhere on the page")
 from core.grandma import intel_completeness
-want = f"情資完整度 {int(intel_completeness(it) * 100)}%"
-progress_texts = [p.proto.text for p in pg.get("progress")]
-check(want in progress_texts and int(intel_completeness(it) * 100) >= 80, f"progress shows completeness {progress_texts} (want {want})")
+progress_texts = [p.proto.text for p in pg.get("progress")]  # 5 個關鍵欄位都有了 → 100%
+check(intel_completeness(it) == 1.0 and progress_texts == ["情資完整度 100%"], f"progress shows completeness {progress_texts}")
 
 # 存檔確認
 from core import store
@@ -212,7 +211,8 @@ if demo_exists:
     check(all(c.get("origin") == store.ORIGIN_SIMULATOR for c in store.list_conversations()), "demo convs marked simulator")
     check(not bk.checkbox(key="confirm_demo").value, "confirm checkbox cleared after action")
     check(bk.selectbox(key="selected_account").value == accs[0]["account"], "top account selected by default")
-    check(len(bk.expander) >= accs[0]["count"], f"one evidence expander per conversation ({len(bk.expander)})")
+    # 每場對話一個證據展開區，另外加最下面的「資料管理」
+    check(len(bk.expander) == accs[0]["count"] + 1, f"one evidence expander per conversation ({len(bk.expander)})")
     # 只出現 1 次的帳戶，透過共用的 LINE ID 串到熱門帳戶
     lonely = accs[-1]["account"]
     bk.selectbox(key="selected_account").set_value(lonely).run()
@@ -224,6 +224,32 @@ bk.checkbox(key="confirm_reset").check().run()
 btn(bk, "清空").click().run()
 check(not bk.exception and store.list_accounts() == [] and store.list_conversations() == [], "reset clears intel")
 check(any("還沒有情資" in i.value for i in bk.info), "backend empty state")
+
+# ---- 情資欄位含「|」、換行、反引號：不能打亂 Markdown 表格 ----
+def table_ok(table, n_rows):
+    """表格每一列都剛好 2 欄（3 個沒跳脫的 |），列數正確（含表頭與分隔列）。"""
+    lines = table.split("\n")
+    return len(lines) == n_rows + 2 and all(len(re.findall(r"(?<!\\)\|", l)) == 3 for l in lines)
+
+NASTY_NAME, NASTY_TYPE = "王|小`明\n有限|公司", "假|冒\n客服"
+nasty = {"bank_code": "822", "account": "99990000555555", "account_name": NASTY_NAME, "line_id": "@demo_pipe",
+         "url": "https://pipe.example/a", "scam_type": NASTY_TYPE, "tactics": ["製造急迫感"]}
+pc = store.new_conversation("戶名 王|小`明\n有限|公司，匯到 822-99990000555555")
+pc["messages"].append({"role": "grandma", "content": "好", "ts": pc["created_at"], "source": "mock"})
+pc["intel"] = nasty
+store.save_conversation(pc)
+pp = AppTest.from_file(os.path.join(root, "pages/1_阿嬤對話.py"), default_timeout=30)
+pp.session_state["conv"] = pc
+pp.run()
+table = next(md.value for md in pp.markdown if md.value.startswith("| 欄位 | 內容 |"))
+check(not pp.exception and table_ok(table, 6), f"grandma page: intel table survives | and newline:\n{table}")
+check("`王\\|小'明 有限\\|公司`" in table and "`假\\|冒 客服`" in table, "grandma page: values escaped, not dropped")
+bp = AppTest.from_file(BACKEND, default_timeout=30)
+bp.run()
+table = next(md.value for md in bp.markdown if md.value.startswith("| 欄位 | 內容 |"))
+check(not bp.exception and table_ok(table, 7), f"backend: account detail table survives | and newline:\n{table}")
+check("`王\\|小'明 有限\\|公司`" in table and "`假\\|冒 客服`" in table, "backend: values escaped, not dropped")
+store.reset()
 
 print("\nFAILED:", failed)
 sys.exit(1 if failed else 0)

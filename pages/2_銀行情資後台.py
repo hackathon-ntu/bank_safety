@@ -19,7 +19,7 @@ import re
 import streamlit as st
 
 from core import bedrock, store
-from core.grandma import defang_url
+from core.grandma import code_span, defang_url
 from core.grandma import safe_markdown as safe_md
 
 st.set_page_config(page_title="銀行情資後台", page_icon="🏦", layout="wide")
@@ -31,10 +31,6 @@ else:
 
 STATUS_ICON = {store.STATUS_PENDING: "🟡", store.STATUS_MONITORED: "🔴", store.STATUS_DISMISSED: "⚪"}
 ORIGIN_LABEL = {store.ORIGIN_SIMULATOR: "🤖 模擬對打", store.ORIGIN_MANUAL: "🧑 真人輸入"}
-
-
-def code_span(value: str) -> str:
-    return "`" + str(value).replace("`", "'") + "`"
 
 
 def short_time(ts: str | None) -> str:
@@ -150,10 +146,11 @@ with tab_acc:
             bank = f"{acc['bank_code']}（{acc.get('bank_name', '')}）" if acc.get("bank_code") else "—"
             rows = [
                 ("🏦 銀行", bank),
-                ("💳 帳號", code_span(acc["account"])),
-                ("👤 戶名", "、".join(code_span(n) for n in acc.get("account_names") or []) or "—"),
-                ("🎭 詐騙類型", "、".join(acc.get("scam_types") or []) or "—"),
-                ("🧩 話術手法", "、".join(code_span(t) for t in acc.get("tactics") or []) or "—"),
+                # 表格裡的情資欄位一律用 code_span(…, table=True)：戶名、詐騙類型可能含「|」或換行，會打亂表格
+                ("💳 帳號", code_span(acc["account"], table=True)),
+                ("👤 戶名", "、".join(code_span(n, table=True) for n in acc.get("account_names") or []) or "—"),
+                ("🎭 詐騙類型", "、".join(code_span(t, table=True) for t in acc.get("scam_types") or []) or "—"),
+                ("🧩 話術手法", "、".join(code_span(t, table=True) for t in acc.get("tactics") or []) or "—"),
                 ("📅 首次／最後出現", f"{short_time(acc.get('first_seen'))} ／ {short_time(acc.get('last_seen'))}"),
                 ("📋 審核狀態", f"{STATUS_ICON.get(acc.get('status'), '')} {acc.get('status')}"
                  + (f"（{short_time(acc.get('status_updated_at'))} 更新）" if acc.get("status_updated_at") else "")),
@@ -162,7 +159,7 @@ with tab_acc:
                 rows.append((
                     "♻️ 重新開啟",
                     f"曾於 {short_time(acc.get('dismissed_at'))} 排除（誤報），"
-                    f"{short_time(acc['reopened_at'])} 因對話 {code_span(acc.get('reopened_by') or '—')} 再次回報，自動改回待審核",
+                    f"{short_time(acc['reopened_at'])} 因對話 {code_span(acc.get('reopened_by') or '—', table=True)} 再次回報，自動改回待審核",
                 ))
             st.markdown("| 欄位 | 內容 |\n|---|---|\n" + "\n".join(f"| {k} | {v} |" for k, v in rows))
 

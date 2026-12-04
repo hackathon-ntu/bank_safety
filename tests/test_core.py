@@ -186,16 +186,52 @@ check("8 個數字" in r_bad["reply"] and r_bad["intel"]["account"] == "11616516
       f"short account -> ask again, keep old account: {r_bad['reply']} {r_bad['intel']['account']}")
 h += [{"role": "grandma", "content": r_bad["reply"]}, {"role": "scammer", "content": "好啦你快點"}]
 r_ask = grandma.grandma_reply(h)
-check("網址" not in r_ask["reply"] or "點了都沒反應" not in r_ask["reply"], f"no reply about a URL never sent: {r_ask['reply']}")
+# 帳號、銀行、戶名都有了，下一個缺的是 LINE ID → 問 LINE；對方沒給過網址，不能講到網址
+check(r_ask["reply"] == grandma._MOCK_ASK["line_id"][0] and "網址" not in r_ask["reply"],
+      f"asks for the next missing field (LINE ID), nothing about a URL never sent: {r_ask['reply']}")
 # 走完整流程：詐騙方只給回撥電話時，情資裡不能出現帳號
 r_phone = grandma.grandma_reply([{"role": "scammer", "content": "我是地檢署，有問題請回撥 02-2345-6789"}])
 check(r_phone["intel"]["account"] is None and "抄下來了" not in r_phone["reply"], f"phone number is not an account: {r_phone}")
+
+# ---- 3c. MOCK 阿嬤的第一句要回應開場白，不是一開口就問帳號 ----
+POLICE_LINES = grandma._MOCK_OPENING[0][1]
+check(r_phone["reply"] in POLICE_LINES and "帳號" not in r_phone["reply"], f"opening from 地檢署 -> reacts to it first: {r_phone['reply']}")
+for opening, group in [("這裡是地檢署，妳的健保卡遭人冒用開立人頭帳戶，涉及洗錢案件，請配合調查。", 0),
+                       ("您好，這裡是購物網站客服。因為系統設定錯誤，您的訂單被設成 12 期分期付款，每月會重複扣款。", 1),
+                       ("您好，這裡是網拍平台客服。買家反映無法下單，您的賣場尚未完成金流認證，需要協助您處理。", 2),
+                       ("您好，我是投資顧問阿傑，最近 USDT 套利保證穩賺，一天 3% 報酬，名額有限喔！", 3)]:
+    first = grandma.grandma_reply([{"role": "scammer", "content": opening}])
+    check(first["reply"] in grandma._MOCK_OPENING[group][1] and first["source"] == "mock",
+          f"opening reply picked by keyword group {group}: {first['reply']}")
+first = grandma.grandma_reply([{"role": "scammer", "content": "你好，這裡是客服中心"}])
+check(first["reply"] in grandma._MOCK_OPENING_DEFAULT, f"no keyword -> generic opening reply: {first['reply']}")
+all_opening = [l for _, ls in grandma._MOCK_OPENING for l in ls] + grandma._MOCK_OPENING_DEFAULT
+asks = [l for ls in grandma._MOCK_ASK.values() for l in ls]
+check(len(set(all_opening)) == len(all_opening) and not set(all_opening) & set(asks + grandma._MOCK_STALL),
+      "opening replies are distinct from the ask/stall lines")
+# 第二句才進入套情資流程：問帳號
+h2 = [{"role": "scammer", "content": "這裡是地檢署，請配合調查。"}, {"role": "grandma", "content": first["reply"]},
+      {"role": "scammer", "content": "這是偵查不公開，不能告訴任何人。"}]
+second = grandma.grandma_reply(h2)
+check(second["reply"] in grandma._MOCK_ASK["account"], f"second reply starts asking for the account: {second['reply']}")
+# 開場白就帶了帳號：照舊先回應帳號（上面 3b 的 r_ok），不會被開場台詞蓋掉
+check(r_ok["reply"] not in all_opening, "opening that already contains an account is still answered with the read-back")
+
+# ---- 3d. MOCK：對話最後一則是阿嬤（對方還沒回話）時，不重複回應上一則詐騙訊息 ----
+h3 = [{"role": "scammer", "content": "請匯到822-1161651654，戶名王曉明"}, {"role": "grandma", "content": r_ok["reply"]}]
+n1 = grandma.grandma_reply(h3)
+check(n1["reply"] == grandma._MOCK_NUDGE[1] and n1["reply"] != r_ok["reply"] and "抄下來了" not in n1["reply"],
+      f"history ends with grandma -> nudge instead of repeating the read-back: {n1['reply']}")
+check(n1["intel"]["account"] == "1161651654" and n1["source"] == "mock", "nudge keeps the accumulated intel")
+n2 = grandma.grandma_reply(h3 + [{"role": "grandma", "content": n1["reply"]}])
+check(n2["reply"] == grandma._MOCK_NUDGE[0] and n2["reply"] != n1["reply"], f"two nudges in a row are different lines: {n2['reply']}")
 
 # ---- 4. grandma mock multi-turn ----
 hist = [{"role": "scammer", "content": samples[0]["text"]}]
 r = grandma.grandma_reply(hist)
 print("  turn1:", r)
-check(r["source"] == "mock" and r["reply"] and r["intel"]["line_id"] == "@demo_stock888", "grandma turn1 line id")
+check(r["source"] == "mock" and "@demo_stock888" in r["reply"] and "找不到人" in r["reply"]
+      and r["intel"]["line_id"] == "@demo_stock888", "grandma turn1 reacts to the LINE ID in the pasted message")
 hist += [{"role": "grandma", "content": r["reply"]},
          {"role": "scammer", "content": "阿嬤請匯到 822-99990000123456，戶名王小明，今天內一定要匯喔"}]
 r2 = grandma.grandma_reply(hist)
@@ -207,7 +243,42 @@ merged = grandma.merge_intel(r["intel"], r2["intel"])
 check(merged["line_id"] == "@demo_stock888" and merged["account"] == "99990000123456", "merge keeps both")
 check(grandma.grandma_reply([])["reply"] == grandma.OPENING_REPLY, "empty history opening")
 check(grandma.defang_url("https://a.b.com/x") == "hxxps://a[.]b[.]com/x", "defang")
-check(abs(grandma.intel_completeness(merged) - 1.0) < 1e-9 or grandma.intel_completeness(merged) >= 0.8, f"completeness {grandma.intel_completeness(merged)}")
+# 5 個關鍵欄位拿到 4 個（銀行代碼、帳號、戶名、LINE ID），對方沒給網址 → 剛好 4/5
+check(merged["url"] is None and grandma.intel_completeness(merged) == 4 / 5, f"completeness {grandma.intel_completeness(merged)}")
+check(grandma.intel_completeness({**merged, "url": "https://a.example"}) == 1.0 and grandma.intel_completeness({}) == 0.0
+      and grandma.intel_completeness(None) == 0.0, "completeness bounds")
+
+# ---- 4b. 詐騙類型：籠統的值不蓋掉已經判出的明確類型 ----
+mi = grandma.merge_intel
+check(mi({"scam_type": "假網拍"}, {"scam_type": "其他詐騙"})["scam_type"] == "假網拍", "merge: 其他詐騙 does not overwrite a specific type")
+check(mi({"scam_type": "假網拍"}, {"scam_type": None})["scam_type"] == "假網拍", "merge: empty does not overwrite")
+check(mi({"scam_type": "假網拍"}, {"scam_type": "不明類型"})["scam_type"] == "假網拍", "merge: free-text type does not overwrite a specific type")
+check(mi({"scam_type": "其他詐騙"}, {"scam_type": "假網拍"})["scam_type"] == "假網拍", "merge: specific type replaces a vague one")
+check(mi({"scam_type": None}, {"scam_type": "其他詐騙"})["scam_type"] == "其他詐騙", "merge: vague type kept when nothing better is known")
+check(mi({"scam_type": "假網拍"}, {"scam_type": "假投資"})["scam_type"] == "假投資", "merge: between specific types the latest still wins (no voting)")
+check(mi(None, None) == grandma.empty_intel() and mi({"account": "1"}, {"account": None})["account"] == "1", "merge: other fields unchanged")
+cb = grandma._combine
+check(cb({"scam_type": "假網拍"}, {"scam_type": "其他詐騙"})["scam_type"] == "假網拍", "combine: rule's specific type beats LLM's vague one")
+check(cb({"scam_type": "假網拍"}, {"scam_type": "假投資"})["scam_type"] == "假投資", "combine: LLM's specific type still preferred")
+check(cb({"scam_type": "假網拍"}, {"scam_type": None})["scam_type"] == "假網拍" and cb({}, {})["scam_type"] is None, "combine: falls back to rule / None")
+check(cb({"account_name": "王小明"}, {"account_name": "王小明先生"})["account_name"] == "王小明先生", "combine: account_name still prefers LLM")
+
+# ---- 4c. code_span：情資欄位放進 Markdown（表格）前的跳脫 ----
+cs = grandma.code_span
+check(cs("王小明") == "`王小明`" and cs("王小明", table=True) == "`王小明`", "code_span plain value")
+check(cs("a`b") == "`a'b`", "code_span replaces backticks")
+check(cs("王|小明", table=True) == "`王\\|小明`", f"code_span escapes | in table cells: {cs('王|小明', table=True)}")
+check(cs("王|小明") == "`王|小明`", "code_span leaves | alone outside tables")
+check(cs("王小明\n（人頭）\r\n帳戶", table=True) == "`王小明 （人頭） 帳戶`" and "\n" not in cs("a\n\nb"), "code_span flattens newlines")
+check(cs(" a|b`c\n|d ", table=True) == "`a\\|b'c \\|d`", "code_span combined")
+check(cs(None) == "`None`" and cs(822) == "`822`", "code_span accepts non-strings")
+# LLM 填的戶名只要求出現在原文，所以真的可能帶「|」和換行
+pipe_txt = "戶名 王|小明\n有限公司，帳號 99990000111111"
+v = grandma.validate_intel({"account_name": "王|小明\n有限公司", "scam_type": "假|冒"}, pipe_txt)
+check(v["account_name"] == "王|小明\n有限公司" and v["scam_type"] == "假|冒", f"validate_intel can return | and newline {v}")
+row = f"| 戶名 | {cs(v['account_name'], table=True)} |"
+import re as _re
+check("\n" not in row and len(_re.findall(r"(?<!\\)\|", row)) == 3, f"table row stays one row with 2 cells: {row}")
 
 # ---- 5. store counting ----
 store.reset()

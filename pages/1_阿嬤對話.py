@@ -11,7 +11,7 @@ from datetime import datetime
 import streamlit as st
 
 from core import bedrock, store
-from core.grandma import bank_name, defang_url, grandma_reply, intel_completeness, merge_intel
+from core.grandma import bank_name, code_span, defang_url, grandma_reply, intel_completeness, merge_intel
 from core.grandma import safe_markdown as safe_md
 
 st.set_page_config(page_title="阿嬤對話", page_icon="👵", layout="wide")
@@ -24,10 +24,6 @@ else:
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
-
-
-def code_span(value: str) -> str:
-    return "`" + str(value).replace("`", "'") + "`"
 
 
 def run_grandma_turn(conv: dict) -> None:
@@ -94,7 +90,7 @@ with right:
         ("🎭 話術類型", intel.get("scam_type")),
     ]
     table = "| 欄位 | 內容 |\n|---|---|\n" + "\n".join(
-        f"| {label} | {code_span(v) if v else '—'} |" for label, v in rows
+        f"| {label} | {code_span(v, table=True) if v else '—'} |" for label, v in rows
     )
     st.markdown(table)
 

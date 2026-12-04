@@ -1,4 +1,4 @@
-"""詐騙集團模擬 Agent：scammer_reply(history, scenario) -> {"reply", "give_up", "source"}
+"""詐騙集團模擬 Agent：scammer_reply(history, scenario) -> {"reply", "give_up", "end_reason", "patience_left", "source"}
 
 用途：讓 AI 阿嬤自動對打（simulator/run_eval.py），評測拖延與套話能力，也用來產生銀行後台的 demo 資料。
 
